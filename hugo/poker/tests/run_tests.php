@@ -3527,46 +3527,19 @@ test('image_search bing fallback returns real images', (int)($iszJson['count'] ?
 test('image_search bing source url exposed', strpos($iszJson['source'] ?? '', 'bing.com/images/search') !== false, $out);
 unset($GLOBALS['__imageSearchFixtureHtml']);
 
-// --- 百度 / 360 兜底引擎：Bing 被风控时中文关键词仍能出图 ---
-$baiduUrl = App\Services\ImageSearchService::buildBaiduUrl('钱包');
-test('image_search buildBaiduUrl targets baidu acjson', strpos($baiduUrl, 'https://image.baidu.com/search/acjson?') === 0 && strpos($baiduUrl, 'word=%E9%92%B1%E5%8C%85') !== false, $baiduUrl);
-$so360Url = App\Services\ImageSearchService::build360Url('钱包');
-test('image_search build360Url targets so.com json', strpos($so360Url, 'https://image.so.com/j?q=%E9%92%B1%E5%8C%85') === 0, $so360Url);
-test('image_search buildSourceUrl maps engines', App\Services\ImageSearchService::buildSourceUrl('bing', 'cat') === App\Services\ImageSearchService::buildBingUrl('cat')
-    && App\Services\ImageSearchService::buildSourceUrl('baidu', 'cat') === App\Services\ImageSearchService::buildBaiduUrl('cat')
-    && App\Services\ImageSearchService::buildSourceUrl('so360', 'cat') === App\Services\ImageSearchService::build360Url('cat')
+// --- 仅 Google / Bing：其他来源（如百度/360 JSON）必须视为无图 ---
+test('image_search buildSourceUrl maps bing/google', App\Services\ImageSearchService::buildSourceUrl('bing', 'cat') === App\Services\ImageSearchService::buildBingUrl('cat')
     && App\Services\ImageSearchService::buildSourceUrl('none', 'cat') === App\Services\ImageSearchService::buildUrl('cat'), '');
 
-$baiduJson = '{"data":[{"middleURL":"https:\/\/img2.baidu.com\/it\/u=1&fm=253"},{"thumbURL":"https:\/\/img2.baidu.com\/it\/u=2"},{"hoverURL":"https:\/\/img2.baidu.com\/it\/u=3"},{"middleURL":"https:\/\/img2.baidu.com\/it\/u=1&fm=253"},{"middleURL":""},{}]}';
-$baiduParsed = App\Services\ImageSearchService::parseBaiduImageUrls($baiduJson, 20);
-test('image_search parses baidu json urls', $baiduParsed === ['https://img2.baidu.com/it/u=1&fm=253', 'https://img2.baidu.com/it/u=2', 'https://img2.baidu.com/it/u=3'], json_encode($baiduParsed));
-test('image_search baidu respects limit', count(App\Services\ImageSearchService::parseBaiduImageUrls($baiduJson, 2)) === 2, '');
-test('image_search baidu invalid json returns empty', App\Services\ImageSearchService::parseBaiduImageUrls('<html></html>', 20) === [], '');
-
-$so360Json = '{"list":[{"thumb_bak":"https:\/\/p0.ssl.qhimgs1.com\/a.jpg"},{"thumb":"https:\/\/p0.ssl.qhimgs1.com\/b.jpg"},{"img":"http:\/\/p0.so.qhimg.com\/c.jpg"},{"thumb":"https:\/\/p0.ssl.qhimgs1.com\/a.jpg"},{"thumb":"ftp:\/\/bad.example\/d.jpg"}]}';
-$so360Parsed = App\Services\ImageSearchService::parse360ImageUrls($so360Json, 20);
-test('image_search parses 360 json urls', $so360Parsed === ['https://p0.ssl.qhimgs1.com/a.jpg', 'https://p0.ssl.qhimgs1.com/b.jpg', 'http://p0.so.qhimg.com/c.jpg'], json_encode($so360Parsed));
-test('image_search 360 drops non-http urls', strpos(implode(' ', $so360Parsed), 'ftp://') === false, implode(' ', $so360Parsed));
-
-// 端到端：Bing 全部失败 → 百度兜底
+$baiduJson = '{"data":[{"middleURL":"https:\/\/img2.baidu.com\/it\/u=1&fm=253"},{"thumbURL":"https:\/\/img2.baidu.com\/it\/u=2"},{"hoverURL":"https:\/\/img2.baidu.com\/it\/u=3"}]}';
 $GLOBALS['__imageSearchFixtureHtml'] = $baiduJson;
 resetRequest();
 $_GET = ['q' => '钱包', 'limit' => 20, 'validate' => '0'];
 $_SERVER['REQUEST_METHOD'] = 'GET';
 $out = runApiEndpoint(dirname(__DIR__) . '/api/image_search.php');
-$iszBaiduJson = json_decode($out, true);
-test('image_search falls back to baidu when bing empty', ($iszBaiduJson['engine'] ?? '') === 'baidu' && (int)($iszBaiduJson['count'] ?? 0) === 3, $out);
-test('image_search baidu source url exposed', strpos($iszBaiduJson['source'] ?? '', 'image.baidu.com/search/acjson') !== false, $out);
-
-// 端到端：百度也失败 → 360 兜底
-$GLOBALS['__imageSearchFixtureHtml'] = $so360Json;
-resetRequest();
-$_GET = ['q' => '钱包', 'limit' => 20, 'validate' => '0'];
-$_SERVER['REQUEST_METHOD'] = 'GET';
-$out = runApiEndpoint(dirname(__DIR__) . '/api/image_search.php');
-$isz360Json = json_decode($out, true);
-test('image_search falls back to so360 when baidu empty', ($isz360Json['engine'] ?? '') === 'so360' && (int)($isz360Json['count'] ?? 0) === 3, $out);
-test('image_search so360 source url exposed', strpos($isz360Json['source'] ?? '', 'image.so.com/j') !== false, $out);
+$iszNoneJson = json_decode($out, true);
+test('image_search ignores non google/bing sources', ($iszNoneJson['engine'] ?? '') === 'none' && (int)($iszNoneJson['count'] ?? -1) === 0 && ($iszNoneJson['images'] ?? null) === [], $out);
+test('image_search empty result exposes google source', strpos($iszNoneJson['source'] ?? '', 'google.com/search') !== false, $out);
 unset($GLOBALS['__imageSearchFixtureHtml']);
 
 // --- 代理优先 + 直连兜底：响应 via 字段标明实际网络路线 ---
@@ -3700,14 +3673,14 @@ $liveMeta = App\Services\ImageSearchService::searchWithMeta('cat', 20);
 $liveImages = $liveMeta['images'];
 if (count($liveImages) > 0) {
     test('image_search live returns real images via proxy', count($liveImages) > 0 && preg_match('#^https?://#', $liveImages[0]) === 1, json_encode(array_slice($liveImages, 0, 3)));
-    test('image_search live engine is google or bing', in_array($liveMeta['engine'], ['google', 'bing', 'baidu', 'so360'], true), $liveMeta['engine']);
+    test('image_search live engine is google or bing', in_array($liveMeta['engine'], ['google', 'bing'], true), $liveMeta['engine']);
     // 端到端实网（走接口）
     resetRequest();
     $_GET = ['q' => 'cat', 'limit' => 10];
     $_SERVER['REQUEST_METHOD'] = 'GET';
     $out = runApiEndpoint(dirname(__DIR__) . '/api/image_search.php');
     $liveJson = json_decode($out, true);
-    test('image_search live endpoint returns images', ($liveJson['ok'] ?? false) === true && (int)($liveJson['count'] ?? 0) > 0 && in_array($liveJson['engine'] ?? '', ['google', 'bing', 'baidu', 'so360'], true), substr($out, 0, 300));
+    test('image_search live endpoint returns images', ($liveJson['ok'] ?? false) === true && (int)($liveJson['count'] ?? 0) > 0 && in_array($liveJson['engine'] ?? '', ['google', 'bing'], true), substr($out, 0, 300));
     // 实网可访问性校验：HEAD/Range GET 探测，须返回可外链的图片地址
     $liveVal = App\Services\ImageSearchService::validate($liveImages, 10);
     test('image_search live validate finds accessible images', $liveVal['checked'] > 0 && count($liveVal['images']) > 0 && preg_match('#^https?://#', $liveVal['images'][0]) === 1, json_encode($liveVal));

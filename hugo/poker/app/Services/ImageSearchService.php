@@ -7,13 +7,12 @@ namespace App\Services;
 /**
  * 图片关键词搜索服务。
  *
- * 引擎策略：
+ * 引擎策略（仅 Google / Bing，两者都无图时返回空）：
  *  - Google Images（原始口径，`tbm=isch` + tbs 筛选 + i1.wp.com 代理改写）。
  *    注意：Google 现对服务端请求一律返回 JS 引导页（enablejs 墙），换代理也绕不过，
  *    真实环境常常 0 条。
  *  - Bing Images：服务端直接渲染 `class="iusc"` 锚点的 `m="{...murl...}"`，无需 JS；
  *    对机房 IP 会间歇风控，故多端点重试。
- *  - 百度 / 360 图片 JSON 接口：Bing 无结果时的中文关键词兜底。
  *
  * 网络层：curl 优先、流上下文回退。代理自动检测与 `archive.php` 一致：`setProxy()`
  * 显式指定优先，否则读取 `APP_IMAGE_SEARCH_PROXY` / `WAYBACK_PROXY` / `HTTPS_PROXY` /
@@ -181,31 +180,10 @@ class ImageSearchService
         ];
     }
 
-    /** 构造百度图片 JSON 接口 URL（中文关键词最稳的兜底引擎） */
-    public static function buildBaiduUrl(string $keyword): string
-    {
-        return 'https://image.baidu.com/search/acjson?tn=resultjson_com&ipn=rj&word=' . urlencode($keyword) . '&pn=0&rn=30';
-    }
-
-    /** 构造 360 图片 JSON 接口 URL */
-    public static function build360Url(string $keyword): string
-    {
-        return 'https://image.so.com/j?q=' . urlencode($keyword) . '&src=srp&sn=0&pn=30';
-    }
-
-    /** 当前引擎对应的结果页地址（用于接口返回 source 字段） */
+    /** 当前引擎对应的结果页地址（用于接口返回 source 字段；仅 Google/Bing 两个引擎） */
     public static function buildSourceUrl(string $engine, string $keyword): string
     {
-        if ($engine === 'bing') {
-            return self::buildBingUrl($keyword);
-        }
-        if ($engine === 'baidu') {
-            return self::buildBaiduUrl($keyword);
-        }
-        if ($engine === 'so360') {
-            return self::build360Url($keyword);
-        }
-        return self::buildUrl($keyword);
+        return $engine === 'bing' ? self::buildBingUrl($keyword) : self::buildUrl($keyword);
     }
 
     /**
@@ -289,89 +267,6 @@ class ImageSearchService
                 }
             }
         }
-        $outputs = [];
-        foreach ($urls as $u) {
-            if (count($outputs) >= $limit) {
-                break;
-            }
-            if (!is_string($u) || !preg_match('#^https?://#i', $u)) {
-                continue;
-            }
-            if (in_array($u, $outputs, true)) {
-                continue;
-            }
-            $outputs[] = $u;
-        }
-        return $outputs;
-    }
-
-    /**
-     * 解析百度图片 JSON（`data[].middleURL/thumbURL/hoverURL`）。
-     * 百度对机房 IP 的容忍度远高于 Bing，中文关键词几乎总能拿到结果。
-     */
-    public static function parseBaiduImageUrls(string $json, int $limit = self::MAX_RESULTS): array
-    {
-        if ($json === '') {
-            return [];
-        }
-        $data = json_decode($json, true);
-        if (!is_array($data) || !isset($data['data']) || !is_array($data['data'])) {
-            return [];
-        }
-        $urls = [];
-        foreach ($data['data'] as $row) {
-            if (!is_array($row)) {
-                continue;
-            }
-            $u = '';
-            foreach (['middleURL', 'thumbURL', 'hoverURL'] as $key) {
-                if (!empty($row[$key]) && is_string($row[$key])) {
-                    $u = $row[$key];
-                    break;
-                }
-            }
-            if ($u === '' && isset($row['replaceUrl'][0]['ObjURL']) && is_string($row['replaceUrl'][0]['ObjURL'])) {
-                $u = $row['replaceUrl'][0]['ObjURL'];
-            }
-            if ($u !== '') {
-                $urls[] = $u;
-            }
-        }
-        return self::uniqueLimit($urls, $limit);
-    }
-
-    /** 解析 360 图片 JSON（`list[].thumb_bak/thumb/img`） */
-    public static function parse360ImageUrls(string $json, int $limit = self::MAX_RESULTS): array
-    {
-        if ($json === '') {
-            return [];
-        }
-        $data = json_decode($json, true);
-        if (!is_array($data) || !isset($data['list']) || !is_array($data['list'])) {
-            return [];
-        }
-        $urls = [];
-        foreach ($data['list'] as $row) {
-            if (!is_array($row)) {
-                continue;
-            }
-            $u = '';
-            foreach (['thumb_bak', 'thumb', 'img'] as $key) {
-                if (!empty($row[$key]) && is_string($row[$key])) {
-                    $u = $row[$key];
-                    break;
-                }
-            }
-            if ($u !== '') {
-                $urls[] = $u;
-            }
-        }
-        return self::uniqueLimit($urls, $limit);
-    }
-
-    /** 去重 + 只保留 http(s) + 按 $limit 截断 */
-    private static function uniqueLimit(array $urls, int $limit): array
-    {
         $outputs = [];
         foreach ($urls as $u) {
             if (count($outputs) >= $limit) {
@@ -519,47 +414,7 @@ class ImageSearchService
         return [];
     }
 
-    /** 仅走百度图片 JSON 接口 */
-    public static function searchBaidu(string $keyword, int $limit = self::MAX_RESULTS, ?float $deadline = null, ?string $proxy = null): array
-    {
-        $timeout = self::timeoutFor($deadline, 8);
-        if ($timeout === 0) {
-            return [];
-        }
-        $html = self::fetchHtml(self::buildBaiduUrl($keyword), [
-            'user_agent' => self::BROWSER_UA,
-            'referer' => 'https://image.baidu.com/',
-            'headers' => [
-                'Accept: application/json, text/plain, */*',
-                'Accept-Language: zh-CN,zh;q=0.9,en;q=0.8',
-            ],
-            'timeout' => $timeout,
-            'proxy' => self::effectiveProxy($proxy),
-        ]);
-        return $html === null ? [] : self::parseBaiduImageUrls($html, $limit);
-    }
-
-    /** 仅走 360 图片 JSON 接口 */
-    public static function search360(string $keyword, int $limit = self::MAX_RESULTS, ?float $deadline = null, ?string $proxy = null): array
-    {
-        $timeout = self::timeoutFor($deadline, 8);
-        if ($timeout === 0) {
-            return [];
-        }
-        $html = self::fetchHtml(self::build360Url($keyword), [
-            'user_agent' => self::BROWSER_UA,
-            'referer' => 'https://image.so.com/',
-            'headers' => [
-                'Accept: application/json, text/plain, */*',
-                'Accept-Language: zh-CN,zh;q=0.9,en;q=0.8',
-            ],
-            'timeout' => $timeout,
-            'proxy' => self::effectiveProxy($proxy),
-        ]);
-        return $html === null ? [] : self::parse360ImageUrls($html, $limit);
-    }
-
-    /** 按固定网络路线跑完整引擎链（Google → Bing → 百度 → 360） */
+    /** 按固定网络路线跑引擎链（仅 Google → Bing；两者都无结果时返回空） */
     private static function runChain(string $keyword, int $limit, float $deadline, string $proxy): array
     {
         $images = self::searchGoogle($keyword, $limit, $deadline, $proxy);
@@ -570,23 +425,15 @@ class ImageSearchService
         if ($images !== []) {
             return ['engine' => 'bing', 'images' => $images];
         }
-        $images = self::searchBaidu($keyword, $limit, $deadline, $proxy);
-        if ($images !== []) {
-            return ['engine' => 'baidu', 'images' => $images];
-        }
-        $images = self::search360($keyword, $limit, $deadline, $proxy);
-        if ($images !== []) {
-            return ['engine' => 'so360', 'images' => $images];
-        }
         return ['engine' => 'none', 'images' => []];
     }
 
     /**
-     * 关键词搜索（带回溯引擎信息）：
-     * 1) 本机检测到代理（环境变量，同 archive.php）→ 先用代理跑完整引擎链；
+     * 关键词搜索（带回溯引擎信息）：仅使用 Google 与 Bing，两者都没有图片时返回空。
+     * 1) 本机检测到代理（环境变量，同 archive.php）→ 先用代理跑引擎链；
      * 2) 代理链路无结果 → 用剩余预算直连再跑一遍作为兜底。
      *
-     * 返回 ['engine' => 'google'|'bing'|'baidu'|'so360'|'none', 'images' => array,
+     * 返回 ['engine' => 'google'|'bing'|'none', 'images' => array,
      *       'via' => 'proxy'|'direct'|'none', 'proxy' => 实际使用的代理地址（''=直连）]。
      */
     public static function searchWithMeta(string $keyword, int $limit = self::MAX_RESULTS): array
@@ -615,7 +462,7 @@ class ImageSearchService
             return $hit + ['via' => 'direct', 'proxy' => ''];
         }
 
-        error_log('[ImageSearchService] no images for "' . $keyword . '" (google/bing/baidu/360 all empty)');
+        error_log('[ImageSearchService] no images for "' . $keyword . '" (google/bing both empty)');
         return ['engine' => 'none', 'images' => [], 'via' => 'none', 'proxy' => ''];
     }
 

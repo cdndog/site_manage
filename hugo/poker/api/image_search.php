@@ -28,7 +28,7 @@ if (Config::apiCsrfTokens() !== [] && !Security::apiTokenValid() && !Security::h
     return;
 }
 
-// 搜索可能发起多次外网抓取（Google/Bing/百度/360，检测到代理时先走代理再直连兜底），
+// 搜索可能发起多次外网抓取（Google/Bing，检测到代理时先走代理再直连兜底），
 // 放宽 PHP 执行时限，防止受限网络下 file_get_contents/curl 挂满 timeout 触发 max_execution_time 致命错误。
 // 实际耗时由 ImageSearchService 内部的整体预算（TOTAL_BUDGET=24s）约束。
 set_time_limit(0);
@@ -71,6 +71,10 @@ if (isset($_GET['validate']) && is_string($_GET['validate']) && in_array(trim($_
 
 try {
     $result = ImageSearchService::searchWithMeta($keyword, $limit);
+    // 本接口只接受 Google / Bing 来源；其他来源（或未知来源）一律按无图处理
+    if (!in_array($result['engine'], ['google', 'bing'], true)) {
+        $result = ['engine' => 'none', 'images' => [], 'via' => 'none', 'proxy' => null];
+    }
     $checked = count($result['images']);
     $images = $result['images'];
     if ($validate) {
