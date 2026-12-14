@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # 所有入参均通过命令行选项传入，不读取环境变量，避免环境变量污染程序
-API_BASE="https://wpk.cpanice.com/v2"
+API_BASE="https://wptg.wptdata.com/v2"
 API_TOKEN=""
 API_TIMEOUT="120"
 
@@ -164,7 +164,7 @@ while IFS= read -r config_line || [[ -n "$config_line" ]]; do
     [[ -z "$config_line" || "$config_line" == \#* ]] && continue
 
     # 支持两种列顺序，便于与 batch_crawler_weixin_article_upload.sh 共用配置：
-    #   1) domain|(unused)|lang|geo|git_name|pubdir[|mp_id[|series]]
+    #   1) git_name|(unused)|lang|geo|domain|pubdir[|mp_id[|series]]
     #   2) mp_id|git_name|site_dir|lang|geo|site_domain|pubdir[|series]
     # 旧配置末尾补一列 mp_id 后，两种脚本都可以直接使用。
     IFS='|' read -r f1 f2 f3 f4 f5 f6 f7 _rest <<< "$config_line"
@@ -176,10 +176,10 @@ while IFS= read -r config_line || [[ -n "$config_line" ]]; do
         domain="$f6"
         pubdir="$f7"
     else
-        domain="$f1"
+        git_name="$f1"
         lang="$f3"
         geo="$f4"
-        git_name="$f5"
+        domain="$f5"
         pubdir="$f6"
     fi
     pubdir="${pubdir:-article}"
@@ -329,6 +329,10 @@ while IFS= read -r line || [[ -n "$line" ]]; do
         fi
 
         echo "Uploading $topic_id ($topic_url) keyword=$keyword site=$git_name pubdir=$pubdir"
+        if [ $site_index -ne 0 ]; then
+            ts=$(date +%s)
+            ctx_id=$(printf '%s%08x%05x%d%08d' "$ts" "$ts" $((10#$(date +%N)/1000)) $((RANDOM%10)) $(((RANDOM*32768+RANDOM)%100000000)))
+        fi
         if upload_topic "$domain" "$lang" "$geo" "$git_name" "$pubdir" "$keyword" "$ctx_id" "$topic_json"; then
             mark_uploaded "$upload_key"
             UPLOAD_COUNT=$((UPLOAD_COUNT + 1))
