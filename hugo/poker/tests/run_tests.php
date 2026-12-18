@@ -4856,8 +4856,47 @@ test('rewritetask t=all returns handled-today record as lowest priority', count(
 $rwSpecific = runRequest(['t' => $rwId, 'csrf_token' => 'uivision-key-1'], [], 'GET', [], '/api/rewritetask.php');
 $rwSpecificParts = explode('|', trim($rwSpecific));
 test('rewritetask specific t returns handled-today record as lowest priority', count($rwSpecificParts) === 8 && $rwSpecificParts[0] === $rwId, $rwSpecific);
+$rwContentOut = runRequest(['t' => 'rewrite kw body', 'csrf_token' => 'uivision-key-1'], [], 'GET', [], '/api/rewritetask.php');
+$rwContentParts = explode('|', trim($rwContentOut));
+test('rewritetask matches json content', count($rwContentParts) === 8 && $rwContentParts[0] === $rwId, $rwContentOut);
 $rwNormalTask = runRequest(['t' => 'RWNORMAL001', 'csrf_token' => 'uivision-key-1'], [], 'GET', [], '/api/rewritetask.php');
 test('rewritetask does not expose enable topics', trim($rwNormalTask) === '', $rwNormalTask);
+
+$rwLimitIds = [];
+for ($i = 0; $i < 25; $i++) {
+    $limitCtxId = sprintf('RWLIMIT%03d', $i);
+    $rwLimitIds[] = $limitCtxId;
+    App\Services\RewriteService::saveRecord([
+        'ctx_id' => $limitCtxId,
+        'git_name' => 'rw-limit',
+        'domain' => 'rw-limit.example',
+        'keyword' => 'rewrite limit twenty kw',
+        'pubdir' => 'article',
+        'status' => 'rewrite',
+        'lang' => 'en',
+        'geo' => 'US',
+        'lasttask' => '',
+        'content' => '<p>limit twenty body</p>',
+    ]);
+}
+$rwLimitOld = [];
+for ($i = 0; $i < 5; $i++) {
+    $rwLimitOld[sprintf('RWLIMIT%03d', $i)] = true;
+}
+$rwLimitOkay = true;
+$rwLimitLast = '';
+for ($run = 0; $run < 30; $run++) {
+    $limitRecord = App\Services\RewriteService::nextTask('rewrite limit twenty kw');
+    $rwLimitLast = is_array($limitRecord) ? (string)($limitRecord['ctx_id'] ?? '') : 'null';
+    if (!is_array($limitRecord) || isset($rwLimitOld[$rwLimitLast])) {
+        $rwLimitOkay = false;
+        break;
+    }
+}
+test('rewritetask nextTask limits candidates to latest 20', $rwLimitOkay, $rwLimitLast);
+foreach ($rwLimitIds as $limitCtxId) {
+    App\Services\RewriteService::deleteByCtxId($limitCtxId);
+}
 
 $rwPriorityHandledId = '17920894836ad11d8b5e900991146735';
 $rwPriorityPendingId = '17920894836ad11d8b5e900991146736';

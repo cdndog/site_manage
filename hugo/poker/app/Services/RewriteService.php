@@ -197,46 +197,46 @@ class RewriteService
             return null;
         }
         $today = date('Ymd');
-        $isAll = $query === 'all';
-        $candidates = [];
-        $handledToday = [];
-        foreach (self::all() as $record) {
-            if ((string)$record['status'] !== self::STATUS) {
+        foreach ([true, false] as $pending) {
+            [$where, $params] = self::taskWhere($query, $pending, $today);
+            $row = Database::fetchOne(
+                'SELECT "ctx_id" FROM ('
+                . 'SELECT "ctx_id" FROM "sitetopic"' . $where . ' ORDER BY "id" DESC LIMIT 20'
+                . ') AS "recent" ORDER BY RANDOM() LIMIT 1',
+                $params
+            );
+            $ctxId = isset($row['ctx_id']) ? (string)$row['ctx_id'] : '';
+            if ($ctxId === '') {
                 continue;
             }
-            if ($isAll) {
-                if ((string)$record['keyword'] === '') {
-                    continue;
-                }
-            } elseif (!self::matchesTask($record, $query)) {
-                continue;
+            $record = self::byCtxId($ctxId);
+            if ($record !== null) {
+                return $record;
             }
-            if ((string)$record['lasttask'] === $today) {
-                $handledToday[] = $record;
-                continue;
-            }
-            $candidates[] = $record;
         }
-        if (count($candidates) === 0) {
-            $candidates = $handledToday;
-        }
-        if (count($candidates) === 0) {
-            return null;
-        }
-        return $candidates[array_rand($candidates)];
+        return null;
     }
 
-    private static function matchesTask(array $record, string $needle): bool
+    private static function taskWhere(string $query, bool $pending, string $today): array
     {
-        if ((string)$record['ctx_id'] === $needle) {
-            return true;
+        $where = ' WHERE "status" = :status';
+        $params = ['status' => self::STATUS];
+        if ($query === 'all') {
+            $where .= ' AND "keyword" != \'\'';
+        } else {
+            $jsonLike = Database::isPg() ? '"json"::text ILIKE :like' : '"json" LIKE :like';
+            $where .= ' AND ("ctx_id" = :q OR "keyword" = :q OR "git_name" = :q OR "domain" = :q'
+                . ' OR "pubdir" = :q OR "status" = :q2 OR "lang" = :q OR "geo" = :q'
+                . ' OR "lasttask" = :q OR ' . $jsonLike . ')';
+            $params['q'] = $query;
+            $params['q2'] = $query;
+            $params['like'] = '%' . $query . '%';
         }
-        foreach (self::FIELDS as $field) {
-            if ((string)$record[$field] === $needle) {
-                return true;
-            }
-        }
-        return stripos(self::jsonFor($record), $needle) !== false;
+        $where .= $pending
+            ? ' AND COALESCE("lasttask", \'\') != :today'
+            : ' AND "lasttask" = :today';
+        $params['today'] = $today;
+        return [$where, $params];
     }
 
     public static function saveRecord(array $record, $path = null)
