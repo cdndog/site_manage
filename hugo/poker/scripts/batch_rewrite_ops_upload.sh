@@ -3,6 +3,7 @@ set -euo pipefail
 
 # 所有入参均通过命令行选项传入，不读取环境变量，避免环境变量污染程序
 API_BASE="https://wptg.wptdata.com/v2"
+API_BASE_OVERRIDE=""
 API_TOKEN=""
 API_TIMEOUT="120"
 
@@ -30,8 +31,10 @@ Usage: $0 -f <topic_file> [options]
 
   -c <file>   Site config file, default: crawler_publish_config.txt
               Accepted layouts:
-                domain|(unused)|lang|geo|git_name|pubdir[|mp_id[|series]]
+                git_name|sitedir|lang|geo|domain|pubdir[|api_base]
                 mp_id|git_name|site_dir|lang|geo|site_domain|pubdir[|series]
+              Optional api_base overrides the default API base for that site
+              (ignored when -b is given).
               If the topic json has a non-empty "pubdir", it takes precedence;
               otherwise the pubdir from the config file is used.
   -b <url>    API base URL, default: https://wpk.cpanice.com/v2
@@ -62,6 +65,7 @@ while getopts ":f:t:c:b:k:m:u:x:h" opt; do
             ;;
         b)
             API_BASE="$OPTARG"
+            API_BASE_OVERRIDE="$OPTARG"
             ;;
         k)
             API_TOKEN="$OPTARG"
@@ -158,6 +162,7 @@ CONFIG_LANGS=()
 CONFIG_GEOS=()
 CONFIG_GITS=()
 CONFIG_PUBDIRS=()
+CONFIG_API_BASES=()
 
 while IFS= read -r config_line || [[ -n "$config_line" ]]; do
     config_line="${config_line%$'\r'}"
@@ -175,14 +180,17 @@ while IFS= read -r config_line || [[ -n "$config_line" ]]; do
         geo="$f5"
         domain="$f6"
         pubdir="$f7"
+        api_base="$f8"
     else
         git_name="$f1"
         lang="$f3"
         geo="$f4"
         domain="$f5"
         pubdir="$f6"
+        api_base="$f7"
     fi
     pubdir="${pubdir:-article}"
+    api_base="${API_BASE_OVERRIDE:-${api_base:-$API_BASE}}"
 
     if [[ -z "$git_name" ]]; then
         echo "WARN: skip config line without git_name: $config_line" >&2
@@ -194,6 +202,7 @@ while IFS= read -r config_line || [[ -n "$config_line" ]]; do
     CONFIG_GEOS+=("$geo")
     CONFIG_GITS+=("$git_name")
     CONFIG_PUBDIRS+=("$pubdir")
+    CONFIG_API_BASES+=("$api_base")
 done < "$CONFIG_FILE"
 
 if [[ ${#CONFIG_GITS[@]} -eq 0 ]]; then
@@ -217,7 +226,7 @@ mark_failed() {
 
 upload_topic() {
     local domain="$1" lang="$2" geo="$3" git_name="$4" pubdir="$5"
-    local keyword="$6" ctx_id="$7" topic_json="$8"
+    local keyword="$6" ctx_id="$7" topic_json="$8" api_base="$9"
 
     local payload response curl_status
     payload="$(jq -cn \
@@ -244,7 +253,7 @@ upload_topic() {
     # 成功与否统一以响应 JSON 的 ok 字段为准。
     set +e
     response="$(curl -sS --max-time "$API_TIMEOUT" \
-        -X POST "$API_BASE/api/rewrite_ops.php" \
+        -X POST "$api_base/api/rewrite_ops.php" \
         -H 'Content-Type: application/json' \
         -H "X-CSRF-Token: $API_TOKEN" \
         --data-binary "$payload")"
@@ -268,7 +277,7 @@ UPLOAD_COUNT=0
 FAIL_COUNT=0
 
 for ((site_index = 0; site_index < ${#CONFIG_GITS[@]}; site_index++)); do
-    echo "Site[$site_index]: domain=${CONFIG_DOMAINS[$site_index]:-'-'} git_name=${CONFIG_GITS[$site_index]} lang=${CONFIG_LANGS[$site_index]:-'-'} geo=${CONFIG_GEOS[$site_index]:-'-'} pubdir(config)=${CONFIG_PUBDIRS[$site_index]}"
+    echo "Site[$site_index]: domain=${CONFIG_DOMAINS[$site_index]:-'-'} git_name=${CONFIG_GITS[$site_index]} lang=${CONFIG_LANGS[$site_index]:-'-'} geo=${CONFIG_GEOS[$site_index]:-'-'} pubdir(config)=${CONFIG_PUBDIRS[$site_index]} api_base=${CONFIG_API_BASES[$site_index]}"
 done
 
 # 外层 topic、内层站点：每个 topic 只读取/解析一次，再分发到各站点上传，
@@ -310,6 +319,7 @@ while IFS= read -r line || [[ -n "$line" ]]; do
         geo="${CONFIG_GEOS[$site_index]}"
         domain="${CONFIG_DOMAINS[$site_index]}"
         config_pubdir="${CONFIG_PUBDIRS[$site_index]}"
+        api_base="${CONFIG_API_BASES[$site_index]}"
         # topic json 的 pubdir 优先，没有时使用站点配置的 pubdir
         pubdir="${json_pubdir:-$config_pubdir}"
 
@@ -333,7 +343,7 @@ while IFS= read -r line || [[ -n "$line" ]]; do
             ts=$(date +%s)
             ctx_id=$(printf '%s%08x%05x%d%08d' "$ts" "$ts" $((10#$(date +%N)/1000)) $((RANDOM%10)) $(((RANDOM*32768+RANDOM)%100000000)))
         fi
-        if upload_topic "$domain" "$lang" "$geo" "$git_name" "$pubdir" "$keyword" "$ctx_id" "$topic_json"; then
+        if upload_topic "$domain" "$lang" "$geo" "$git_name" "$pubdir" "$keyword" "$ctx_id" "$topic_json" "$api_base"; then
             mark_uploaded "$upload_key"
             UPLOAD_COUNT=$((UPLOAD_COUNT + 1))
             echo "Uploaded $upload_key"
