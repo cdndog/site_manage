@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # 所有入参均通过命令行选项传入，不读取环境变量，避免环境变量污染程序
-API_BASE="https://wptg.wptdata.com/v2"
+API_BASE="https://wpk.cpanice.com/v2"
 API_BASE_OVERRIDE=""
 API_TOKEN=""
 API_TIMEOUT="120"
@@ -14,10 +14,17 @@ FAILED_FILE="rewrite_failed.list"
 TOPIC_FILE=""
 PROCESS_MODE="today"
 
+# 同一篇文章（ctx_id 相同）最多上传到多少个网站
+MAX_SITES_PER_ARTICLE=3
+
 PROCESS_FILE_TMP=""
+STATE_PAIRS_TMP=""
+LOCK_DIR=""
 
 cleanup() {
     if [[ -n "$PROCESS_FILE_TMP" ]]; then rm -f "$PROCESS_FILE_TMP"; fi
+    if [[ -n "$STATE_PAIRS_TMP" ]]; then rm -f "$STATE_PAIRS_TMP"; fi
+    if [[ -n "$LOCK_DIR" ]]; then rm -rf "$LOCK_DIR"; fi
 }
 trap cleanup EXIT
 
@@ -46,9 +53,15 @@ Usage: $0 -f <topic_file> [options]
 
 Topics are uploaded to api/rewrite_ops.php with post_status=rewrite.
 Uploaded records are keyed by
-<topic_id>|<domain>|<lang>|<geo>|<git_name>|<pubdir>, so the same topic is
-uploaded once per distinct site config. Remove a line from the uploaded file to
-retry it.
+<ctx_id>|<domain>|<lang>|<geo>|<git_name>|<pubdir>, so the same article
+(ctx_id) is uploaded once per distinct site config.
+Local records keep the article's original ctx_id, while each upload sends a
+freshly generated post_uuid so the backend database does not deduplicate
+different site uploads into one row.
+Each article is uploaded to at most 3 different sites. Sites already holding
+the fewest published articles are selected first (counts come from the uploaded
+record file), keeping publication counts balanced across sites.
+Remove a line from the uploaded file to retry it.
 EOF
 }
 
@@ -128,6 +141,30 @@ if [[ ! -f "$CONFIG_FILE" ]]; then
     exit 2
 fi
 
+# 防止定时任务重叠/并发运行：多个进程同时读取旧的 uploaded 记录，会各自
+# 认为文章还未达到 3 个站点上限，从而把同一 ctx_id 上传到远超 3 个站点。
+LOCK_FILE="${UPLOADED_FILE}.lock"
+if command -v flock >/dev/null 2>&1; then
+    exec 9>"$LOCK_FILE"
+    if ! flock -n 9; then
+        echo "SKIP another upload process is already running (lock: $LOCK_FILE)" >&2
+        exit 0
+    fi
+else
+    LOCK_DIR="${LOCK_FILE}.d"
+    if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+        old_pid="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+        if [[ -n "$old_pid" ]] && ! kill -0 "$old_pid" 2>/dev/null; then
+            rm -rf "$LOCK_DIR"
+        fi
+        if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+            echo "SKIP another upload process is already running (lock: $LOCK_DIR)" >&2
+            exit 0
+        fi
+    fi
+    printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null || true
+fi
+
 # 当天日期（UTC，与 topic_json 中 update_date 的 Z 时间保持一致）
 TODAY=$(date -u +%Y-%m-%d)
 
@@ -163,6 +200,7 @@ CONFIG_GEOS=()
 CONFIG_GITS=()
 CONFIG_PUBDIRS=()
 CONFIG_API_BASES=()
+CONFIG_SITE_KEYS=()
 
 while IFS= read -r config_line || [[ -n "$config_line" ]]; do
     config_line="${config_line%$'\r'}"
@@ -203,12 +241,56 @@ while IFS= read -r config_line || [[ -n "$config_line" ]]; do
     CONFIG_GITS+=("$git_name")
     CONFIG_PUBDIRS+=("$pubdir")
     CONFIG_API_BASES+=("$api_base")
+    CONFIG_SITE_KEYS+=("${git_name:-$domain}")
 done < "$CONFIG_FILE"
 
-if [[ ${#CONFIG_GITS[@]} -eq 0 ]]; then
+SITE_COUNT_TOTAL=${#CONFIG_GITS[@]}
+if [[ "$SITE_COUNT_TOTAL" -eq 0 ]]; then
     echo "ERROR: no valid site config in: $CONFIG_FILE" >&2
     exit 2
 fi
+
+# 已发布文章统计：从 uploaded 记录中提取唯一的 (文章标识|站点) 对。
+# 兼容旧记录（第一列可能是 topic_id，站点取 git_name，缺失时回退到 domain）。
+STATE_PAIRS_TMP="$(mktemp)"
+refresh_state_pairs() {
+    awk -F'|' '
+        /^[[:space:]]*$/ || /^[[:space:]]*#/ { next }
+        {
+            article = $1
+            git_name = $5
+            domain = $2
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", article)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", git_name)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", domain)
+            site = (git_name != "" ? git_name : domain)
+            if (article == "" || site == "") next
+            key = article "\t" site
+            if (key in seen) next
+            seen[key] = 1
+            print article "|" site
+        }
+    ' "$UPLOADED_FILE" > "$STATE_PAIRS_TMP"
+}
+refresh_state_pairs
+
+# 每个站点已发布文章数（按配置项索引）
+SITE_COUNT=()
+for ((site_index = 0; site_index < SITE_COUNT_TOTAL; site_index++)); do
+    site_key="${CONFIG_SITE_KEYS[$site_index]}"
+    site_count="$(awk -F'|' -v k="$site_key" '$2 == k { c++ } END { print c + 0 }' "$STATE_PAIRS_TMP")"
+    SITE_COUNT[$site_index]=$site_count
+done
+
+article_site_count() {
+    local article="$1"
+    awk -F'|' -v a="$article" '$1 == a { c++ } END { print c + 0 }' "$STATE_PAIRS_TMP"
+}
+
+article_on_site() {
+    local article="$1" site_key="$2"
+    grep -Fqx -- "${article}|${site_key}" "$STATE_PAIRS_TMP" >/dev/null 2>&1
+}
 
 is_uploaded() {
     grep -Fqx -- "$1" "$UPLOADED_FILE" >/dev/null 2>&1
@@ -222,6 +304,22 @@ mark_failed() {
     if ! grep -Fqx -- "$1" "$FAILED_FILE" >/dev/null 2>&1; then
         printf '%s\n' "$1" >> "$FAILED_FILE"
     fi
+}
+
+# 每次上传都生成新的 post_uuid，避免后端数据库按同一 ctx_id 只插入一条记录。
+# 本地 uploaded/失败记录仍使用文章原始 ctx_id，用于统计与去重。
+generate_upload_ctx_id() {
+    local ts ms nanos rand_digit rand_tail
+    ts=$(date +%s)
+    nanos=$(date +%N 2>/dev/null || true)
+    if [[ "$nanos" =~ ^[0-9]+$ ]]; then
+        ms=$((10#$nanos / 1000))
+    else
+        ms=$(( (RANDOM * 32768 + RANDOM) % 1000000000 ))
+    fi
+    rand_digit=$((RANDOM % 10))
+    rand_tail=$(( (RANDOM * 32768 + RANDOM) % 100000000 ))
+    printf '%s%08x%05x%d%08d' "$ts" "$ts" "$ms" "$rand_digit" "$rand_tail"
 }
 
 upload_topic() {
@@ -275,13 +373,11 @@ upload_topic() {
 
 UPLOAD_COUNT=0
 FAIL_COUNT=0
+LIMIT_SKIP_COUNT=0
 
-for ((site_index = 0; site_index < ${#CONFIG_GITS[@]}; site_index++)); do
-    echo "Site[$site_index]: domain=${CONFIG_DOMAINS[$site_index]:-'-'} git_name=${CONFIG_GITS[$site_index]} lang=${CONFIG_LANGS[$site_index]:-'-'} geo=${CONFIG_GEOS[$site_index]:-'-'} pubdir(config)=${CONFIG_PUBDIRS[$site_index]} api_base=${CONFIG_API_BASES[$site_index]}"
+for ((site_index = 0; site_index < SITE_COUNT_TOTAL; site_index++)); do
+    echo "Site[$site_index]: domain=${CONFIG_DOMAINS[$site_index]:-'-'} git_name=${CONFIG_GITS[$site_index]} lang=${CONFIG_LANGS[$site_index]:-'-'} geo=${CONFIG_GEOS[$site_index]:-'-'} pubdir(config)=${CONFIG_PUBDIRS[$site_index]} api_base=${CONFIG_API_BASES[$site_index]} published_count=${SITE_COUNT[$site_index]}"
 done
-
-# 外层 topic、内层站点：每个 topic 只读取/解析一次，再分发到各站点上传，
-# 避免配置项越多、topic 文件被重复解析越多次
 while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%$'\r'}"
     [[ -z "$line" || "$line" == \#* ]] && continue
@@ -313,23 +409,86 @@ while IFS= read -r line || [[ -n "$line" ]]; do
         ctx_id=""
     fi
 
-    for ((site_index = 0; site_index < ${#CONFIG_GITS[@]}; site_index++)); do
+    # 本地记录/统计/去重统一使用文章原始 ctx_id（缺失时退回 topic_id）；
+    # 实际上传的 post_uuid 会在每次上传前重新生成
+    article_id="${ctx_id:-$topic_id}"
+    if [[ -z "$article_id" ]]; then
+        echo "SKIP missing article id: $topic_id" >&2
+        continue
+    fi
+
+    refresh_state_pairs
+    published_sites="$(article_site_count "$article_id")"
+    if (( published_sites >= MAX_SITES_PER_ARTICLE )); then
+        echo "SKIP article limit reached ($published_sites/$MAX_SITES_PER_ARTICLE sites): $article_id"
+        LIMIT_SKIP_COUNT=$((LIMIT_SKIP_COUNT + 1))
+        continue
+    fi
+
+    remaining_slots=$((MAX_SITES_PER_ARTICLE - published_sites))
+    echo "Article $article_id: published_sites=$published_sites remaining_slots=$remaining_slots"
+
+    # 最多尝试 remaining_slots 个站点；每次选择当前已发布文章数最少的可用站点
+    # （数量相同时按配置文件顺序，成功上传后计数 +1，下一次自然轮到其他站点）
+    attempted_sites=" "
+    for ((attempt = 0; attempt < remaining_slots; attempt++)); do
+        # 每次上传前重新读取 uploaded 记录，防止外部并发写入后突破 3 站上限
+        refresh_state_pairs
+        current_site_total="$(article_site_count "$article_id")"
+        if (( current_site_total >= MAX_SITES_PER_ARTICLE )); then
+            echo "STOP article limit reached during processing ($current_site_total/$MAX_SITES_PER_ARTICLE sites): $article_id"
+            break
+        fi
+
+        best_index=""
+        best_count=0
+
+        for ((site_index = 0; site_index < SITE_COUNT_TOTAL; site_index++)); do
+            case "$attempted_sites" in
+                *" $site_index "*) continue ;;
+            esac
+
+            git_name="${CONFIG_GITS[$site_index]}"
+            site_key="${CONFIG_SITE_KEYS[$site_index]}"
+            if article_on_site "$article_id" "$site_key"; then
+                continue
+            fi
+
+            domain="${CONFIG_DOMAINS[$site_index]}"
+            lang="${CONFIG_LANGS[$site_index]}"
+            geo="${CONFIG_GEOS[$site_index]}"
+            pubdir="${json_pubdir:-${CONFIG_PUBDIRS[$site_index]}}"
+            upload_key="${article_id}|${domain}|${lang}|${geo}|${git_name}|${pubdir}"
+            if is_uploaded "$upload_key"; then
+                continue
+            fi
+
+            count="${SITE_COUNT[$site_index]}"
+            if [[ -z "$best_index" ]] || (( count < best_count )); then
+                best_index="$site_index"
+                best_count="$count"
+            fi
+        done
+
+        if [[ -z "$best_index" ]]; then
+            echo "No available site left for article $article_id" >&2
+            break
+        fi
+
+        site_index="$best_index"
+        attempted_sites="${attempted_sites}${site_index} "
+
         git_name="${CONFIG_GITS[$site_index]}"
+        site_key="${CONFIG_SITE_KEYS[$site_index]}"
         lang="${CONFIG_LANGS[$site_index]}"
         geo="${CONFIG_GEOS[$site_index]}"
         domain="${CONFIG_DOMAINS[$site_index]}"
-        config_pubdir="${CONFIG_PUBDIRS[$site_index]}"
+        pubdir="${json_pubdir:-${CONFIG_PUBDIRS[$site_index]}}"
         api_base="${CONFIG_API_BASES[$site_index]}"
-        # topic json 的 pubdir 优先，没有时使用站点配置的 pubdir
-        pubdir="${json_pubdir:-$config_pubdir}"
 
         # 去重 key 覆盖所有会写入服务端的站点字段：
         # 完全相同的配置项只上传一次，不同 lang/geo/domain 的配置项互不影响
-        upload_key="${topic_id}|${domain}|${lang}|${geo}|${git_name}|${pubdir}"
-        if is_uploaded "$upload_key"; then
-            echo "SKIP already uploaded: $upload_key"
-            continue
-        fi
+        upload_key="${article_id}|${domain}|${lang}|${geo}|${git_name}|${pubdir}"
 
         if [[ -z "$keyword" ]]; then
             echo "ERROR: cannot extract keyword from title.text[0] / keyword for $topic_id" >&2
@@ -338,15 +497,14 @@ while IFS= read -r line || [[ -n "$line" ]]; do
             continue
         fi
 
-        echo "Uploading $topic_id ($topic_url) keyword=$keyword site=$git_name pubdir=$pubdir"
-        if [ $site_index -ne 0 ]; then
-            ts=$(date +%s)
-            ctx_id=$(printf '%s%08x%05x%d%08d' "$ts" "$ts" $((10#$(date +%N)/1000)) $((RANDOM%10)) $(((RANDOM*32768+RANDOM)%100000000)))
-        fi
-        if upload_topic "$domain" "$lang" "$geo" "$git_name" "$pubdir" "$keyword" "$ctx_id" "$topic_json" "$api_base"; then
+        upload_ctx_id="$(generate_upload_ctx_id)"
+        echo "Uploading $article_id ($topic_url) keyword=$keyword site=$git_name pubdir=$pubdir post_uuid=$upload_ctx_id published_count=$best_count"
+        if upload_topic "$domain" "$lang" "$geo" "$git_name" "$pubdir" "$keyword" "$upload_ctx_id" "$topic_json" "$api_base"; then
             mark_uploaded "$upload_key"
+            printf '%s|%s\n' "$article_id" "$site_key" >> "$STATE_PAIRS_TMP"
+            SITE_COUNT[$site_index]=$((SITE_COUNT[$site_index] + 1))
             UPLOAD_COUNT=$((UPLOAD_COUNT + 1))
-            echo "Uploaded $upload_key"
+            echo "Uploaded $upload_key (site published_count=$best_count -> $((best_count + 1)))"
         else
             mark_failed "$upload_key"
             FAIL_COUNT=$((FAIL_COUNT + 1))
@@ -355,7 +513,7 @@ while IFS= read -r line || [[ -n "$line" ]]; do
     done
 done < "$PROCESS_FILE"
 
-echo "Done: uploaded=$UPLOAD_COUNT failed=$FAIL_COUNT (uploaded_file=$UPLOADED_FILE failed_file=$FAILED_FILE)"
+echo "Done: uploaded=$UPLOAD_COUNT failed=$FAIL_COUNT limit_skipped=$LIMIT_SKIP_COUNT (uploaded_file=$UPLOADED_FILE failed_file=$FAILED_FILE)"
 
 if [[ $FAIL_COUNT -gt 0 ]]; then
     exit 1
