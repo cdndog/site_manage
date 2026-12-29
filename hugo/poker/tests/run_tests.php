@@ -4971,6 +4971,7 @@ test('rewritelist page renders table', strpos($rwListHtml, '改写列表') !== f
 $rwAdminName = App\Repositories\UserRepository::findByUsername('seedadmin') !== null ? 'seedadmin' : 'admin';
 $rwAdminCookie = ['siteops_uid' => 'rwadmin1', 'siteops_auth' => App\Support\Security::buildAuthCookie($rwAdminName, time() + 3600)];
 $rwListEditorHtml = runRequest([], [], 'GET', $rwAdminCookie, '/rewritelist.php');
+test('rewritelist batch delete controls rendered', strpos($rwListEditorHtml, 'rewriteBatchDelBtn') !== false && strpos($rwListEditorHtml, 'rewriteBatchDeleteModal') !== false && strpos($rwListEditorHtml, 'checkbox: true') !== false && strpos($rwListEditorHtml, 'action=delete-rewrites') !== false && strpos($rwListEditorHtml, 'onCheckAll: rewriteBatchUpdateBar') !== false, substr($rwListEditorHtml, 0, 200));
 $rwFilesConfig = App\Config::baseKey('rewrite_files', []);
 $rwFirstFile = is_array($rwFilesConfig) && count($rwFilesConfig) > 0 ? (string)reset($rwFilesConfig) : '';
 test('rewritelist import exposes configured rewrite_files', $rwFirstFile !== '' && strpos($rwListEditorHtml, '<select class="form-control" id="rewriteImportPath"') !== false && strpos($rwListEditorHtml, $rwFirstFile) !== false, $rwFirstFile . ' / ' . substr($rwListEditorHtml, 0, 80));
@@ -5077,6 +5078,17 @@ $rwDel = json_decode(runRequest([], ['action' => 'delete-rewrite', 'ctx_id' => $
 test('rewritelist delete removes rewrite row', is_array($rwDel) && !empty($rwDel['rows'][0]['ok']) && App\Repositories\TopicRepository::byCtxId($rwDelId) === null, json_encode($rwDel, JSON_UNESCAPED_UNICODE));
 test('rewrite service refuses to delete non-rewrite topic', !App\Services\RewriteService::deleteByCtxId('RWNORMAL001') && App\Repositories\TopicRepository::byCtxId('RWNORMAL001') !== null, 'RWNORMAL001');
 
+$rwBatchDel1 = '17920894836ad11d8b5e900991146731';
+$rwBatchDel2 = '17920894836ad11d8b5e900991146732';
+App\Services\RewriteService::saveRecord(array_merge($rwRecord, ['ctx_id' => $rwBatchDel1, 'keyword' => 'batch delete one', 'lasttask' => '']));
+App\Services\RewriteService::saveRecord(array_merge($rwRecord, ['ctx_id' => $rwBatchDel2, 'keyword' => 'batch delete two', 'lasttask' => '']));
+$rwBatchDel = json_decode(runRequest([], ['action' => 'delete-rewrites', 'ctx_ids' => $rwBatchDel1 . ',' . $rwBatchDel2 . ',MISSING-RW-BATCH,RWNORMAL001', 'csrf_token' => 'uivision-key-1'], 'POST', [], '/rewritelist.php'), true);
+$rwBatchDelRow = is_array($rwBatchDel) ? ($rwBatchDel['rows'][0] ?? []) : [];
+test('rewritelist batch delete removes selected rewrite rows', is_array($rwBatchDel) && !empty($rwBatchDelRow['ok']) && ($rwBatchDelRow['deleted'] ?? -1) === 2 && ($rwBatchDelRow['missing'] ?? -1) === 2 && App\Repositories\TopicRepository::byCtxId($rwBatchDel1) === null && App\Repositories\TopicRepository::byCtxId($rwBatchDel2) === null, json_encode($rwBatchDel, JSON_UNESCAPED_UNICODE));
+test('rewritelist batch delete keeps non-rewrite topic', App\Repositories\TopicRepository::byCtxId('RWNORMAL001') !== null, 'RWNORMAL001');
+$rwBatchDelEmpty = json_decode(runRequest([], ['action' => 'delete-rewrites', 'ctx_ids' => '', 'csrf_token' => 'uivision-key-1'], 'POST', [], '/rewritelist.php'), true);
+test('rewritelist batch delete rejects empty selection', is_array($rwBatchDelEmpty) && ($rwBatchDelEmpty['rows'][0]['ok'] ?? true) === false, json_encode($rwBatchDelEmpty, JSON_UNESCAPED_UNICODE));
+
 App\Repositories\TopicRepository::export();
 $rwExport = (string)@file_get_contents($dataDir . '/topic_monitor_list.txt');
 test('topic export excludes rewrite rows', strpos($rwExport, 'rewrite kw') === false, substr($rwExport, 0, 200));
@@ -5099,6 +5111,27 @@ App\Repositories\TopicRepository::export();
 $rwExportEnabled = (string)@file_get_contents($dataDir . '/topic_monitor_list.txt');
 test('topic export includes row after status enable', strpos($rwExportEnabled, 'rewrite kw') !== false, substr($rwExportEnabled, 0, 200));
 db("DELETE FROM sitetopic WHERE ctx_id IN ('{$rwId}', 'RWNORMAL001')");
+
+echo "== publish list search by pubdomain ==\n";
+App\Repositories\AigcStatusRepository::ensureTable();
+db("DELETE FROM aigc_status WHERE ctx_id IN ('PUBSEARCH-DOMAIN1','PUBSEARCH-DOMAIN2','PUBSEARCH-NULLCOL')");
+db("INSERT INTO aigc_status (\"ctx_id\",\"keyword\",\"lang\",\"pubdomain\",\"createAt\",\"publishAt\",\"search_text\") VALUES ('PUBSEARCH-DOMAIN1','Alpha Topic','en','alpha-poker.example','2026-01-01T00:00:00Z','2026-01-02T00:00:00Z','stale-index.example')");
+db("INSERT INTO aigc_status (\"ctx_id\",\"keyword\",\"lang\",\"pubdomain\",\"createAt\",\"publishAt\") VALUES ('PUBSEARCH-DOMAIN2','Beta Topic','zh','beta-poker.example','2026-01-01T00:00:00Z','2026-01-02T00:00:00Z')");
+db("INSERT INTO aigc_status (\"ctx_id\",\"keyword\",\"lang\",\"pubdomain\",\"createAt\",\"publishAt\") VALUES ('PUBSEARCH-NULLCOL','Null Column Row',NULL,'nullcol-poker.example','2026-01-01T00:00:00Z','2026-01-02T00:00:00Z')");
+
+$pubDomainSearch = App\Repositories\AigcStatusRepository::search('alpha-poker.example', 1, 20);
+test('publish search matches pubdomain despite stale search_text', $pubDomainSearch['total'] === 1 && ($pubDomainSearch['rows'][0]['ctx_id'] ?? '') === 'PUBSEARCH-DOMAIN1', json_encode($pubDomainSearch, JSON_UNESCAPED_UNICODE));
+$pubDomainCaseSearch = App\Repositories\AigcStatusRepository::search('ALPHA-POKER.EXAMPLE', 1, 20);
+test('publish search matches pubdomain case-insensitively', $pubDomainCaseSearch['total'] === 1 && ($pubDomainCaseSearch['rows'][0]['ctx_id'] ?? '') === 'PUBSEARCH-DOMAIN1', json_encode($pubDomainCaseSearch, JSON_UNESCAPED_UNICODE));
+$pubDomainNullSearch = App\Repositories\AigcStatusRepository::search('nullcol-poker.example', 1, 20);
+test('publish search matches pubdomain when other columns are null', $pubDomainNullSearch['total'] === 1 && ($pubDomainNullSearch['rows'][0]['ctx_id'] ?? '') === 'PUBSEARCH-NULLCOL', json_encode($pubDomainNullSearch, JSON_UNESCAPED_UNICODE));
+$pubKeywordSearch = App\Repositories\AigcStatusRepository::search('Beta Topic', 1, 20);
+test('publish search still matches keyword and lang', $pubKeywordSearch['total'] === 1 && ($pubKeywordSearch['rows'][0]['ctx_id'] ?? '') === 'PUBSEARCH-DOMAIN2', json_encode($pubKeywordSearch, JSON_UNESCAPED_UNICODE));
+
+$pubJson = runRequest(['format' => 'json', 'search' => 'beta-poker.example', 'offset' => 0, 'limit' => 20], [], 'GET', [], '/publish_list.php');
+$pubPayload = json_decode($pubJson, true);
+test('publish list json filters by pubdomain', is_array($pubPayload) && (int)($pubPayload['total'] ?? -1) === 1 && ($pubPayload['rows'][0]['ctx_id'] ?? '') === 'PUBSEARCH-DOMAIN2', substr($pubJson, 0, 200));
+db("DELETE FROM aigc_status WHERE ctx_id IN ('PUBSEARCH-DOMAIN1','PUBSEARCH-DOMAIN2','PUBSEARCH-NULLCOL')");
 
 echo "\n========================================\n";
 echo "PASS: {$GLOBALS['pass']}  FAIL: {$GLOBALS['fail']}\n";

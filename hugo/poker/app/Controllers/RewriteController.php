@@ -106,6 +106,10 @@ class RewriteController
                 self::handleDelete();
                 return;
             }
+            if ($method === 'POST' && isset($_POST['action']) && $_POST['action'] === 'delete-rewrites') {
+                self::handleDeletes();
+                return;
+            }
             if ($method === 'POST' && isset($_POST['action']) && $_POST['action'] === 'import-articles') {
                 self::handleImportArticles();
                 return;
@@ -137,6 +141,68 @@ class RewriteController
             return;
         }
         self::emitJson(['total' => 1, 'rows' => [['ok' => true, 'message' => 'deleted']]]);
+    }
+
+    /**
+     * 解析批量操作的 ctx_ids：支持数组（ctx_ids[]=a&ctx_ids[]=b）或逗号分隔字符串，去空去重。
+     */
+    private static function parseCtxIds()
+    {
+        $raw = isset($_POST['ctx_ids']) ? $_POST['ctx_ids'] : '';
+        $list = is_array($raw) ? $raw : explode(',', (string)$raw);
+        $ids = [];
+        foreach ($list as $item) {
+            $id = trim((string)$item);
+            if ($id !== '') {
+                $ids[$id] = true;
+            }
+        }
+        return array_keys($ids);
+    }
+
+    /**
+     * 批量删除改写：逐条按 rewrite 状态校验后删除，不存在的 id 计入 missing。
+     */
+    private static function handleDeletes()
+    {
+        Security::requirePermission('rewrite.manage');
+        if (!Security::csrfVerify(Security::requestToken())) {
+            self::emitJson(['total' => 0, 'rows' => [['ok' => false, 'message' => 'CSRF token invalid']]]);
+            return;
+        }
+        $ctxIds = self::parseCtxIds();
+        if (count($ctxIds) === 0) {
+            self::emitJson(['total' => 0, 'rows' => [['ok' => false, 'message' => '未选择改写数据']]]);
+            return;
+        }
+        $deleted = 0;
+        $missing = 0;
+        $failed = 0;
+        foreach ($ctxIds as $ctxId) {
+            if (RewriteService::byCtxId($ctxId) === null) {
+                $missing++;
+                continue;
+            }
+            if (RewriteService::deleteByCtxId($ctxId)) {
+                $deleted++;
+            } else {
+                $failed++;
+            }
+        }
+        $note = '';
+        if ($missing > 0) {
+            $note .= "，{$missing} 条不存在已跳过";
+        }
+        if ($failed > 0) {
+            $note .= "，{$failed} 条删除失败";
+        }
+        self::emitJson(['total' => count($ctxIds), 'rows' => [[
+            'ok' => $failed === 0,
+            'message' => "批量删除完成：已删除 {$deleted} 条{$note}",
+            'deleted' => $deleted,
+            'missing' => $missing,
+            'failed' => $failed,
+        ]]]);
     }
 
     private static function listData()

@@ -5,6 +5,9 @@
       <div class="d-flex align-items-center" style="gap:6px;">
 <?php if (!empty($can_manage)): ?>
         <button class="btn btn-sm btn-outline-warning" type="button" id="importArticleBtn" title="从 global_config.php base.rewrite_files 配置的列表文件导入需要改写的文章"><i class="bi bi-cloud-download mr-1" aria-hidden="true"></i>导入文章列表</button>
+<?php if ($total > 0): ?>
+        <button class="btn btn-sm btn-outline-danger" type="button" id="rewriteBatchDelBtn" disabled title="删除所有勾选的改写数据" onclick="rewriteBatchDeleteOpen()"><i class="bi bi-trash mr-1" aria-hidden="true"></i>批量删除<span id="rewriteBatchDelCount" class="topic-batch-count"></span></button>
+<?php endif; ?>
 <?php endif; ?>
         <a class="btn btn-sm btn-outline-secondary" href="rewriteops.php"><i class="bi bi-plus-circle mr-1" aria-hidden="true"></i>新增改写</a>
       </div>
@@ -90,6 +93,61 @@
         xhr.send(payload);
       }
 
+      // ===== 批量选择 / 批量删除 =====
+      function rewriteSelectedIds() {
+        if (!(window.jQuery && window.jQuery.fn && window.jQuery.fn.bootstrapTable)) { return []; }
+        var rows = window.jQuery('#table').bootstrapTable('getSelections') || [];
+        var ids = [];
+        for (var i = 0; i < rows.length; i++) {
+          if (rows[i] && rows[i].ctx_id) { ids.push(String(rows[i].ctx_id)); }
+        }
+        return ids;
+      }
+
+      function rewriteBatchUpdateBar() {
+        var n = rewriteSelectedIds().length;
+        var del = document.getElementById('rewriteBatchDelBtn');
+        if (del) { del.disabled = n === 0; }
+        var delCount = document.getElementById('rewriteBatchDelCount');
+        if (delCount) { delCount.textContent = n > 0 ? ' (' + n + ')' : ''; }
+      }
+
+      function rewriteBatchDeleteOpen() {
+        var ids = rewriteSelectedIds();
+        if (ids.length === 0) { sopsToast('请先勾选要删除的改写数据', 'warning'); return; }
+        var n = document.getElementById('rewriteBatchDeleteN');
+        if (n) { n.textContent = String(ids.length); }
+        window.jQuery('#rewriteBatchDeleteModal').modal('show');
+      }
+
+      function rewriteBatchDeleteExecute() {
+        var ids = rewriteSelectedIds();
+        if (ids.length === 0) { window.jQuery('#rewriteBatchDeleteModal').modal('hide'); return; }
+        var btn = document.getElementById('rewriteBatchDeleteConfirmBtn');
+        if (btn) { btn.disabled = true; }
+        var csrf = '<?php echo e(isset($csrf_token) ? $csrf_token : ''); ?>';
+        window.jQuery('#rewriteBatchDeleteModal').modal('hide');
+        var xhr = new XMLHttpRequest();
+        xhr.open('POST', 'rewritelist.php', true);
+        xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
+        xhr.onreadystatechange = function () {
+          if (xhr.readyState !== 4) { return; }
+          if (xhr.status === 401) { if (btn) { btn.disabled = false; } return; }
+          var resp = xhr.status === 200 ? sopsParseJson(xhr.responseText) : null;
+          var row = resp && resp.rows && resp.rows[0];
+          if (row && row.ok) {
+            sopsToast(row.message || '批量删除完成', 'success');
+            rewriteRefreshTable();
+          } else if (row && row.message) {
+            sopsToast(row.message, 'danger');
+          } else {
+            sopsToast('批量删除失败 (HTTP ' + xhr.status + ')', 'danger');
+          }
+          if (btn) { btn.disabled = false; }
+        };
+        xhr.send('action=delete-rewrites&ctx_ids=' + encodeURIComponent(ids.join(',')) + '&csrf_token=' + encodeURIComponent(csrf));
+      }
+
       (function () {
         function initRewriteTable() {
           if (window.jQuery && window.jQuery.fn && window.jQuery.fn.bootstrapTable) {
@@ -111,6 +169,7 @@
                 };
               },
               columns: [
+                { field: '_sel', title: '选择', checkbox: true, align: 'center', width: 40 },
                 { field: 'ctx_id', title: '日期', sortable: true, formatter: rewriteTimeFormatter },
                 { field: 'keyword', title: '改写关键词', sortable: true },
                 { field: 'status', title: '状态', sortable: true },
@@ -122,6 +181,11 @@
                 { field: 'lasttask', title: '上次任务', sortable: true },
                 { field: '_op', title: '操作', class: 'op-col', width: 150, align: 'center', formatter: rewriteEditer }
               ],
+              onCheck: rewriteBatchUpdateBar,
+              onUncheck: rewriteBatchUpdateBar,
+              onCheckAll: rewriteBatchUpdateBar,
+              onUncheckAll: rewriteBatchUpdateBar,
+              onLoadSuccess: rewriteBatchUpdateBar,
               search: true,
               showToggle: true,
               showColumns: true,
@@ -325,6 +389,26 @@
 </script>
 <?php endif; ?>
 <?php if ($total > 0): ?>
+<div class="modal fade" id="rewriteBatchDeleteModal" tabindex="-1" role="dialog" aria-labelledby="rewriteBatchDeleteModalTitle" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered" role="document">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="rewriteBatchDeleteModalTitle"><i class="bi bi-exclamation-triangle text-danger mr-1" aria-hidden="true"></i>批量删除改写数据</h5>
+        <button type="button" class="close" data-dismiss="modal" aria-label="Close">
+          <span aria-hidden="true">&times;</span>
+        </button>
+      </div>
+      <div class="modal-body">
+        <p>确定删除已勾选的 <strong id="rewriteBatchDeleteN">0</strong> 条改写数据吗？</p>
+        <p class="text-danger small mb-0">删除后这些改写数据将被移除，此操作不可恢复。</p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" data-dismiss="modal">取消</button>
+        <button type="button" class="btn btn-danger" id="rewriteBatchDeleteConfirmBtn" onclick="rewriteBatchDeleteExecute()"><i class="bi bi-trash mr-1" aria-hidden="true"></i>确定删除</button>
+      </div>
+    </div>
+  </div>
+</div>
 <div class="modal fade" id="rewriteDeleteModal" tabindex="-1" role="dialog" aria-labelledby="rewriteDeleteModalTitle" aria-hidden="true">
   <div class="modal-dialog modal-dialog-centered" role="document">
     <div class="modal-content">

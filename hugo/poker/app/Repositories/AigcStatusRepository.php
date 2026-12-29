@@ -56,8 +56,14 @@ class AigcStatusRepository
             $rows = Database::fetchAll($sql, [':limit' => $perPage, ':offset' => $offset]);
             return ['rows' => $rows, 'total' => $total];
         }
-        // 全列检索走单列 search_text 索引，避免 6 列 OR 的多次绑定与重复 SCAN
-        $where = ' WHERE "search_text" LIKE :s';
+        // 直接对各列拼接检索：search_text 列只在建列时回填过一次，新增/修改的记录
+        // 不会维护它（且任一列为 NULL 时拼接结果为 NULL），导致按发布域名等列搜不到。
+        // COALESCE 防 NULL，lower() 保证 SQLite / PostgreSQL 都大小写不敏感。
+        $where = ' WHERE lower('
+            . 'COALESCE("pubdomain", \'\') || \'|\' || COALESCE("keyword", \'\') || \'|\' || '
+            . 'COALESCE("lang", \'\') || \'|\' || COALESCE("ctx_id", \'\') || \'|\' || '
+            . 'COALESCE("createAt", \'\') || \'|\' || COALESCE("publishAt", \'\')'
+            . ') LIKE :s';
         $params = [':s' => '%' . strtolower($search) . '%'];
         $countSql = 'SELECT COUNT(*) as cnt FROM "' . self::TABLE . '"' . $where;
         $row = Database::fetchOne($countSql, $params);
