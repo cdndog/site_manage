@@ -13,6 +13,7 @@ FAILED_FILE="rewrite_failed.list"
 
 TOPIC_FILE=""
 PROCESS_MODE="today"
+MAX_SITES_PER_TOPIC="3"
 
 PROCESS_FILE_TMP=""
 
@@ -42,17 +43,18 @@ Usage: $0 -f <topic_file> [options]
   -m <secs>   curl max time, default: 120
   -u <file>   Uploaded record file, default: rewrite_uploaded.list
   -x <file>   Failed record file, default: rewrite_failed.list
+  -n <num>    Max sites per topic, default: 3
   -h          Show this help
 
 Topics are uploaded to api/rewrite_ops.php with post_status=rewrite.
-Uploaded records are keyed by
-<topic_id>|<domain>|<lang>|<geo>|<git_name>|<pubdir>, so the same topic is
-uploaded once per distinct site config. Remove a line from the uploaded file to
-retry it.
+Each topic is uploaded to at most <num> sites (default 3). Sites are chosen
+by fewest published articles first (counted from the uploaded file), so
+article counts stay balanced across sites. Uploaded records are keyed by
+<topic_id>|<domain>|<lang>|<geo>|<git_name>|<pubdir>.
 EOF
 }
 
-while getopts ":f:t:c:b:k:m:u:x:h" opt; do
+while getopts ":f:t:c:b:k:m:u:x:n:h" opt; do
     case "$opt" in
         f)
             TOPIC_FILE="$OPTARG"
@@ -78,6 +80,9 @@ while getopts ":f:t:c:b:k:m:u:x:h" opt; do
             ;;
         x)
             FAILED_FILE="$OPTARG"
+            ;;
+        n)
+            MAX_SITES_PER_TOPIC="$OPTARG"
             ;;
         h)
             usage
@@ -120,6 +125,11 @@ fi
 
 if [[ ! "$API_TIMEOUT" =~ ^[0-9]+$ || "$API_TIMEOUT" -le 0 ]]; then
     echo "ERROR: Invalid value for -m: $API_TIMEOUT (must be a positive integer)" >&2
+    exit 2
+fi
+
+if [[ ! "$MAX_SITES_PER_TOPIC" =~ ^[0-9]+$ || "$MAX_SITES_PER_TOPIC" -le 0 ]]; then
+    echo "ERROR: Invalid value for -n: $MAX_SITES_PER_TOPIC (must be a positive integer)" >&2
     exit 2
 fi
 
@@ -172,7 +182,7 @@ while IFS= read -r config_line || [[ -n "$config_line" ]]; do
     #   1) git_name|(unused)|lang|geo|domain|pubdir[|mp_id[|series]]
     #   2) mp_id|git_name|site_dir|lang|geo|site_domain|pubdir[|series]
     # 旧配置末尾补一列 mp_id 后，两种脚本都可以直接使用。
-    IFS='|' read -r f1 f2 f3 f4 f5 f6 f7 _rest <<< "$config_line"
+    IFS='|' read -r f1 f2 f3 f4 f5 f6 f7 f8 _rest <<< "$config_line"
 
     if [[ "$f1" == MP_* ]]; then
         git_name="$f2"
@@ -276,12 +286,43 @@ upload_topic() {
 UPLOAD_COUNT=0
 FAIL_COUNT=0
 
-for ((site_index = 0; site_index < ${#CONFIG_GITS[@]}; site_index++)); do
-    echo "Site[$site_index]: domain=${CONFIG_DOMAINS[$site_index]:-'-'} git_name=${CONFIG_GITS[$site_index]} lang=${CONFIG_LANGS[$site_index]:-'-'} geo=${CONFIG_GEOS[$site_index]:-'-'} pubdir(config)=${CONFIG_PUBDIRS[$site_index]} api_base=${CONFIG_API_BASES[$site_index]}"
-done
+# 站点标识（不含 pubdir，pubdir 可能随 topic 变化）：domain|lang|geo|git_name
+site_key() {
+    printf '%s|%s|%s|%s' "${CONFIG_DOMAINS[$1]}" "${CONFIG_LANGS[$1]}" "${CONFIG_GEOS[$1]}" "${CONFIG_GITS[$1]}"
+}
 
-# 外层 topic、内层站点：每个 topic 只读取/解析一次，再分发到各站点上传，
-# 避免配置项越多、topic 文件被重复解析越多次
+# 各站点已发布文章数（从 uploaded 记录统计，按 topic_id 去重）
+SITE_COUNTS=()
+for ((site_index = 0; site_index < ${#CONFIG_GITS[@]}; site_index++)); do
+    sk="$(site_key "$site_index")"
+    SITE_COUNTS[$site_index]=$(awk -F'|' -v k="$sk" \
+        'NF >= 5 && ($2"|"$3"|"$4"|"$5) == k && !seen[$1]++ { n++ } END { print n + 0 }' "$UPLOADED_FILE")
+    echo "Site[$site_index]: domain=${CONFIG_DOMAINS[$site_index]:-'-'} git_name=${CONFIG_GITS[$site_index]} lang=${CONFIG_LANGS[$site_index]:-'-'} geo=${CONFIG_GEOS[$site_index]:-'-'} pubdir(config)=${CONFIG_PUBDIRS[$site_index]} api_base=${CONFIG_API_BASES[$site_index]} published=${SITE_COUNTS[$site_index]}"
+done
+echo "Max sites per topic: $MAX_SITES_PER_TOPIC"
+
+# 该 topic 是否已发布到某站点（忽略 pubdir）
+topic_on_site() {
+    awk -F'|' -v t="$1" -v k="$2" \
+        'NF >= 5 && $1 == t && ($2"|"$3"|"$4"|"$5) == k { found = 1; exit } END { exit !found }' "$UPLOADED_FILE"
+}
+
+# 候选站点：未发布过该 topic 的站点，按已发布数升序（相同按配置顺序）
+candidate_sites() {
+    local tid="$1" i
+    for ((i = 0; i < ${#CONFIG_GITS[@]}; i++)); do
+        if ! topic_on_site "$tid" "$(site_key "$i")"; then
+            printf '%d %d\n' "${SITE_COUNTS[$i]}" "$i"
+        fi
+    done | sort -n -k1,1 -k2,2 | awk '{ print $2 }'
+}
+
+new_ctx_id() {
+    local ts
+    ts=$(date +%s)
+    printf '%s%08x%05x%d%08d' "$ts" "$ts" $((RANDOM % 100000)) $((RANDOM % 10)) $(((RANDOM * 32768 + RANDOM) % 100000000))
+}
+
 while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%$'\r'}"
     [[ -z "$line" || "$line" == \#* ]] && continue
@@ -291,69 +332,78 @@ while IFS= read -r line || [[ -n "$line" ]]; do
         continue
     fi
 
-    # 按 | 分割：第1列 ID，第2列 URL，第3列 JSON
     topic_id=$(echo "$line" | cut -d'|' -f1)
     topic_url=$(echo "$line" | cut -d'|' -f2)
     topic_json=$(echo "$line" | cut -d'|' -f3-)
 
-    # JSON 格式不合法则直接跳过（不处理、不记录失败）
     if ! printf '%s' "$topic_json" | jq -e . >/dev/null 2>&1; then
         echo "SKIP invalid JSON: $topic_id" >&2
         continue
     fi
 
     keyword="$(printf '%s' "$topic_json" | jq -r '.title.text[0] // .keyword // empty')"
-    ctx_id="$(printf '%s' "$topic_json" | jq -r '.post_uuid // .ctx_id // empty')"
-    # topic json 中的 pubdir 优先；为空或非字符串时回退到站点配置
+    orig_ctx_id="$(printf '%s' "$topic_json" | jq -r '.post_uuid // .ctx_id // empty')"
     json_pubdir="$(printf '%s' "$topic_json" | jq -r '.pubdir | if type == "string" then . else empty end')"
 
-    # ctx_id 不合法时交给服务端生成，避免整条上传失败
-    if [[ -n "$ctx_id" && ! "$ctx_id" =~ ^[A-Za-z0-9_-]{1,64}$ ]]; then
-        echo "WARN: ignoring invalid ctx_id '$ctx_id' for $topic_id" >&2
-        ctx_id=""
+    if [[ -n "$orig_ctx_id" && ! "$orig_ctx_id" =~ ^[A-Za-z0-9_-]{1,64}$ ]]; then
+        echo "WARN: ignoring invalid ctx_id '$orig_ctx_id' for $topic_id" >&2
+        orig_ctx_id=""
     fi
 
-    for ((site_index = 0; site_index < ${#CONFIG_GITS[@]}; site_index++)); do
+    # 同一篇文章最多发布到 MAX_SITES_PER_TOPIC 个站点
+    done_sites=0
+    for ((i = 0; i < ${#CONFIG_GITS[@]}; i++)); do
+        if topic_on_site "$topic_id" "$(site_key "$i")"; then done_sites=$((done_sites + 1)); fi
+    done
+    need=$((MAX_SITES_PER_TOPIC - done_sites))
+    if [[ $need -le 0 ]]; then
+        echo "SKIP $topic_id: already on $done_sites site(s) (max $MAX_SITES_PER_TOPIC)"
+        continue
+    fi
+
+    if [[ -z "$keyword" ]]; then
+        echo "ERROR: cannot extract keyword from title.text[0] / keyword for $topic_id" >&2
+        mark_failed "${topic_id}|no_keyword"
+        FAIL_COUNT=$((FAIL_COUNT + 1))
+        continue
+    fi
+
+    # 首次上传用原 ctx_id，后续站点生成新的 ctx_id
+    use_orig_ctx=$([[ $done_sites -eq 0 ]] && echo 1 || echo 0)
+
+    # 优先发布量最少的站点；失败则顺延到下一个候选站点
+    for site_index in $(candidate_sites "$topic_id"); do
+        [[ $need -le 0 ]] && break
         git_name="${CONFIG_GITS[$site_index]}"
         lang="${CONFIG_LANGS[$site_index]}"
         geo="${CONFIG_GEOS[$site_index]}"
         domain="${CONFIG_DOMAINS[$site_index]}"
-        config_pubdir="${CONFIG_PUBDIRS[$site_index]}"
         api_base="${CONFIG_API_BASES[$site_index]}"
-        # topic json 的 pubdir 优先，没有时使用站点配置的 pubdir
-        pubdir="${json_pubdir:-$config_pubdir}"
-
-        # 去重 key 覆盖所有会写入服务端的站点字段：
-        # 完全相同的配置项只上传一次，不同 lang/geo/domain 的配置项互不影响
+        pubdir="${json_pubdir:-${CONFIG_PUBDIRS[$site_index]}}"
         upload_key="${topic_id}|${domain}|${lang}|${geo}|${git_name}|${pubdir}"
-        if is_uploaded "$upload_key"; then
-            echo "SKIP already uploaded: $upload_key"
-            continue
-        fi
 
-        if [[ -z "$keyword" ]]; then
-            echo "ERROR: cannot extract keyword from title.text[0] / keyword for $topic_id" >&2
-            mark_failed "$upload_key"
-            FAIL_COUNT=$((FAIL_COUNT + 1))
-            continue
-        fi
+        if [[ $use_orig_ctx -eq 1 ]]; then ctx_id="$orig_ctx_id"; else ctx_id="$(new_ctx_id)"; fi
 
-        echo "Uploading $topic_id ($topic_url) keyword=$keyword site=$git_name pubdir=$pubdir"
-        if [ $site_index -ne 0 ]; then
-            ts=$(date +%s)
-            ctx_id=$(printf '%s%08x%05x%d%08d' "$ts" "$ts" $((10#$(date +%N)/1000)) $((RANDOM%10)) $(((RANDOM*32768+RANDOM)%100000000)))
-        fi
+        echo "Uploading $topic_id ($topic_url) keyword=$keyword site=$git_name published=${SITE_COUNTS[$site_index]} pubdir=$pubdir"
         if upload_topic "$domain" "$lang" "$geo" "$git_name" "$pubdir" "$keyword" "$ctx_id" "$topic_json" "$api_base"; then
             mark_uploaded "$upload_key"
+            SITE_COUNTS[$site_index]=$((SITE_COUNTS[$site_index] + 1))
             UPLOAD_COUNT=$((UPLOAD_COUNT + 1))
+            need=$((need - 1))
+            use_orig_ctx=0
             echo "Uploaded $upload_key"
         else
             mark_failed "$upload_key"
             FAIL_COUNT=$((FAIL_COUNT + 1))
-            echo "FAILED $upload_key" >&2
+            echo "FAILED $upload_key (trying next site)" >&2
         fi
     done
 done < "$PROCESS_FILE"
+
+echo "Site published counts:"
+for ((site_index = 0; site_index < ${#CONFIG_GITS[@]}; site_index++)); do
+    echo "  ${CONFIG_GITS[$site_index]} (${CONFIG_DOMAINS[$site_index]}): ${SITE_COUNTS[$site_index]}"
+done
 
 echo "Done: uploaded=$UPLOAD_COUNT failed=$FAIL_COUNT (uploaded_file=$UPLOADED_FILE failed_file=$FAILED_FILE)"
 
