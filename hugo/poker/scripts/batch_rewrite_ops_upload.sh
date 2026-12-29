@@ -14,17 +14,24 @@ FAILED_FILE="rewrite_failed.list"
 TOPIC_FILE=""
 PROCESS_MODE="today"
 MAX_SITES_PER_TOPIC="3"
-
-# 同一篇文章（ctx_id 相同）最多上传到多少个网站
-MAX_SITES_PER_ARTICLE=3
+# 同一域名同一天最多发布的文章数
+MAX_ARTICLES_PER_SITE_PER_DAY="3"
 
 PROCESS_FILE_TMP=""
 STATE_PAIRS_TMP=""
+SITE_COUNTS_TMP=""
+ARTICLE_COUNTS_TMP=""
+DAILY_SITE_COUNTS_TMP=""
+UPLOADED_KEYS_TMP=""
 LOCK_DIR=""
 
 cleanup() {
     if [[ -n "$PROCESS_FILE_TMP" ]]; then rm -f "$PROCESS_FILE_TMP"; fi
     if [[ -n "$STATE_PAIRS_TMP" ]]; then rm -f "$STATE_PAIRS_TMP"; fi
+    if [[ -n "$SITE_COUNTS_TMP" ]]; then rm -f "$SITE_COUNTS_TMP"; fi
+    if [[ -n "$ARTICLE_COUNTS_TMP" ]]; then rm -f "$ARTICLE_COUNTS_TMP"; fi
+    if [[ -n "$DAILY_SITE_COUNTS_TMP" ]]; then rm -f "$DAILY_SITE_COUNTS_TMP"; fi
+    if [[ -n "$UPLOADED_KEYS_TMP" ]]; then rm -f "$UPLOADED_KEYS_TMP"; fi
     if [[ -n "$LOCK_DIR" ]]; then rm -rf "$LOCK_DIR"; fi
 }
 trap cleanup EXIT
@@ -55,14 +62,16 @@ Usage: $0 -f <topic_file> [options]
 
 Topics are uploaded to api/rewrite_ops.php with post_status=rewrite.
 Uploaded records are keyed by
-<ctx_id>|<domain>|<lang>|<geo>|<git_name>|<pubdir>, so the same article
+<ctx_id>|<domain>|<lang>|<geo>|<git_name>|<pubdir>|<date>, so the same article
 (ctx_id) is uploaded once per distinct site config.
+The last column records the upload date (UTC, YYYY-MM-DD).
 Local records keep the article's original ctx_id, while each upload sends a
 freshly generated post_uuid so the backend database does not deduplicate
 different site uploads into one row.
-Each article is uploaded to at most 3 different sites. Sites already holding
-the fewest published articles are selected first (counts come from the uploaded
-record file), keeping publication counts balanced across sites.
+Each article is uploaded to at most 3 different sites. Each site publishes at
+most 3 articles per day. Sites already holding the fewest published articles
+are selected first (counts come from the uploaded record file), keeping
+publication counts balanced across sites.
 Remove a line from the uploaded file to retry it.
 EOF
 }
@@ -260,41 +269,106 @@ if [[ "$SITE_COUNT_TOTAL" -eq 0 ]]; then
     exit 2
 fi
 
-# 已发布文章统计：从 uploaded 记录中提取唯一的 (文章标识|站点) 对。
-# 兼容旧记录（第一列可能是 topic_id，站点取 git_name，缺失时回退到 domain）。
+# 已发布数据统计（直接从本地 uploaded 文件计算）：
+#   1) 第一列 ctx_id 出现的行数 = 该文章已发布次数（达到上限 3 后不再发布）
+#   2) 第五列域名出现的行数 = 该域名/站点已发布文章数量（用于选择最少的域名）
+# 兼容旧记录第五列为空时回退到第二列 domain。
 STATE_PAIRS_TMP="$(mktemp)"
-refresh_state_pairs() {
-    awk -F'|' '
+SITE_COUNTS_TMP="$(mktemp)"
+ARTICLE_COUNTS_TMP="$(mktemp)"
+DAILY_SITE_COUNTS_TMP="$(mktemp)"
+UPLOADED_KEYS_TMP="$(mktemp)"
+
+refresh_uploaded_stats() {
+    : > "$STATE_PAIRS_TMP"
+    : > "$SITE_COUNTS_TMP"
+    : > "$ARTICLE_COUNTS_TMP"
+    : > "$DAILY_SITE_COUNTS_TMP"
+    : > "$UPLOADED_KEYS_TMP"
+
+    awk -F'|' \
+        -v pairs_file="$STATE_PAIRS_TMP" \
+        -v site_file="$SITE_COUNTS_TMP" \
+        -v article_file="$ARTICLE_COUNTS_TMP" \
+        -v daily_file="$DAILY_SITE_COUNTS_TMP" \
+        -v keys_file="$UPLOADED_KEYS_TMP" \
+        -v today="$TODAY" '
         /^[[:space:]]*$/ || /^[[:space:]]*#/ { next }
         {
             article = $1
-            git_name = $5
-            domain = $2
             gsub(/^[[:space:]]+|[[:space:]]+$/, "", article)
-            gsub(/^[[:space:]]+|[[:space:]]+$/, "", git_name)
-            gsub(/^[[:space:]]+|[[:space:]]+$/, "", domain)
-            site = (git_name != "" ? git_name : domain)
-            if (article == "" || site == "") next
-            key = article "\t" site
-            if (key in seen) next
-            seen[key] = 1
-            print article "|" site
-        }
-    ' "$UPLOADED_FILE" > "$STATE_PAIRS_TMP"
-}
-refresh_state_pairs
 
-# 每个站点已发布文章数（按配置项索引）
-SITE_COUNT=()
-for ((site_index = 0; site_index < SITE_COUNT_TOTAL; site_index++)); do
-    site_key="${CONFIG_SITE_KEYS[$site_index]}"
-    site_count="$(awk -F'|' -v k="$site_key" '$2 == k { c++ } END { print c + 0 }' "$STATE_PAIRS_TMP")"
-    SITE_COUNT[$site_index]=$site_count
-done
+            site = $5
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", site)
+            if (site == "") {
+                site = $2
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", site)
+            }
+
+            if (article == "" || site == "") next
+
+            # 按行计数（重复上传同一站点也会计入已发布次数）
+            article_count[article]++
+            site_count[site]++
+
+            # 去重 key 不包含最后一列日期，兼容旧版没有日期的记录
+            print article "|" $2 "|" $3 "|" $4 "|" $5 "|" $6 > keys_file
+
+            pair = article "|" site
+            if (!(pair in seen_pair)) {
+                seen_pair[pair] = 1
+                print pair > pairs_file
+            }
+
+            # 同一域名 + 同一日期，按不同 ctx_id 统计已发布文章数
+            date = $7
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", date)
+            if (date != "" && substr(date, 1, 10) == today) {
+                daily_key = site "\t" article
+                if (!(daily_key in seen_daily)) {
+                    seen_daily[daily_key] = 1
+                    daily_count[site]++
+                }
+            }
+        }
+        END {
+            for (a in article_count) print a "\t" article_count[a] > article_file
+            for (s in site_count) print s "\t" site_count[s] > site_file
+            for (s in daily_count) print s "\t" today "\t" daily_count[s] > daily_file
+        }
+    ' "$UPLOADED_FILE"
+}
+
+lookup_count() {
+    local file="$1" key="$2" count
+    count="$(awk -F'\t' -v k="$key" '
+        $1 == k { print $2; found = 1; exit }
+        END { if (!found) print 0 }
+    ' "$file")"
+    printf '%s' "${count:-0}"
+}
 
 article_site_count() {
-    local article="$1"
-    awk -F'|' -v a="$article" '$1 == a { c++ } END { print c + 0 }' "$STATE_PAIRS_TMP"
+    lookup_count "$ARTICLE_COUNTS_TMP" "$1"
+}
+
+lookup_daily_count() {
+    local key="$1" count
+    count="$(awk -F'\t' -v k="$key" -v d="$TODAY" '
+        $1 == k && $2 == d { print $3; found = 1; exit }
+        END { if (!found) print 0 }
+    ' "$DAILY_SITE_COUNTS_TMP")"
+    printf '%s' "${count:-0}"
+}
+
+SITE_COUNT=()
+DAILY_SITE_COUNT=()
+reload_site_counts() {
+    local i
+    for ((i = 0; i < SITE_COUNT_TOTAL; i++)); do
+        SITE_COUNT[$i]="$(lookup_count "$SITE_COUNTS_TMP" "${CONFIG_SITE_KEYS[$i]}")"
+        DAILY_SITE_COUNT[$i]="$(lookup_daily_count "${CONFIG_SITE_KEYS[$i]}")"
+    done
 }
 
 article_on_site() {
@@ -302,12 +376,15 @@ article_on_site() {
     grep -Fqx -- "${article}|${site_key}" "$STATE_PAIRS_TMP" >/dev/null 2>&1
 }
 
+refresh_uploaded_stats
+reload_site_counts
+
 is_uploaded() {
-    grep -Fqx -- "$1" "$UPLOADED_FILE" >/dev/null 2>&1
+    grep -Fqx -- "$1" "$UPLOADED_KEYS_TMP" >/dev/null 2>&1
 }
 
 mark_uploaded() {
-    printf '%s\n' "$1" >> "$UPLOADED_FILE"
+    printf '%s|%s\n' "$1" "$TODAY" >> "$UPLOADED_FILE"
 }
 
 mark_failed() {
@@ -325,7 +402,7 @@ generate_upload_ctx_id() {
     if [[ "$nanos" =~ ^[0-9]+$ ]]; then
         ms=$((10#$nanos / 1000))
     else
-        ms=$(( (RANDOM * 32768 + RANDOM) % 1000000000 ))
+        ms=$(( (RANDOM * 32768 + RANDOM) % 1000000 ))
     fi
     rand_digit=$((RANDOM % 10))
     rand_tail=$(( (RANDOM * 32768 + RANDOM) % 100000000 ))
@@ -386,7 +463,7 @@ FAIL_COUNT=0
 LIMIT_SKIP_COUNT=0
 
 for ((site_index = 0; site_index < SITE_COUNT_TOTAL; site_index++)); do
-    echo "Site[$site_index]: domain=${CONFIG_DOMAINS[$site_index]:-'-'} git_name=${CONFIG_GITS[$site_index]} lang=${CONFIG_LANGS[$site_index]:-'-'} geo=${CONFIG_GEOS[$site_index]:-'-'} pubdir(config)=${CONFIG_PUBDIRS[$site_index]} api_base=${CONFIG_API_BASES[$site_index]} published_count=${SITE_COUNT[$site_index]}"
+    echo "Site[$site_index]: domain=${CONFIG_DOMAINS[$site_index]:-'-'} git_name=${CONFIG_GITS[$site_index]} lang=${CONFIG_LANGS[$site_index]:-'-'} geo=${CONFIG_GEOS[$site_index]:-'-'} pubdir(config)=${CONFIG_PUBDIRS[$site_index]} api_base=${CONFIG_API_BASES[$site_index]} published_count=${SITE_COUNT[$site_index]} daily_published_count=${DAILY_SITE_COUNT[$site_index]}"
 done
 while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%$'\r'}"
@@ -417,32 +494,35 @@ while IFS= read -r line || [[ -n "$line" ]]; do
 
     # 本地记录/统计/去重统一使用文章原始 ctx_id（缺失时退回 topic_id）；
     # 实际上传的 post_uuid 会在每次上传前重新生成
-    article_id="${ctx_id:-$topic_id}"
+    article_id="${orig_ctx_id:-$topic_id}"
     if [[ -z "$article_id" ]]; then
         echo "SKIP missing article id: $topic_id" >&2
         continue
     fi
 
-    refresh_state_pairs
+    # 从本地数据文件重新统计：第一列 ctx_id 发布次数、第五列域名发布数量
+    refresh_uploaded_stats
+    reload_site_counts
     published_sites="$(article_site_count "$article_id")"
-    if (( published_sites >= MAX_SITES_PER_ARTICLE )); then
-        echo "SKIP article limit reached ($published_sites/$MAX_SITES_PER_ARTICLE sites): $article_id"
+    if (( published_sites >= MAX_SITES_PER_TOPIC )); then
+        echo "SKIP article limit reached ($published_sites/$MAX_SITES_PER_TOPIC sites): $article_id"
         LIMIT_SKIP_COUNT=$((LIMIT_SKIP_COUNT + 1))
         continue
     fi
 
-    remaining_slots=$((MAX_SITES_PER_ARTICLE - published_sites))
+    remaining_slots=$((MAX_SITES_PER_TOPIC - published_sites))
     echo "Article $article_id: published_sites=$published_sites remaining_slots=$remaining_slots"
 
-    # 最多尝试 remaining_slots 个站点；每次选择当前已发布文章数最少的可用站点
-    # （数量相同时按配置文件顺序，成功上传后计数 +1，下一次自然轮到其他站点）
+    # 最多尝试 remaining_slots 个站点；每次选择当前已发布文章数量最少的可用域名
+    # （数量相同时按配置文件顺序；每次发布成功后重新统计并更新各域计数）
     attempted_sites=" "
     for ((attempt = 0; attempt < remaining_slots; attempt++)); do
-        # 每次上传前重新读取 uploaded 记录，防止外部并发写入后突破 3 站上限
-        refresh_state_pairs
+        # 每次上传前重新读取 uploaded 记录，防止外部并发写入后突破上限
+        refresh_uploaded_stats
+        reload_site_counts
         current_site_total="$(article_site_count "$article_id")"
-        if (( current_site_total >= MAX_SITES_PER_ARTICLE )); then
-            echo "STOP article limit reached during processing ($current_site_total/$MAX_SITES_PER_ARTICLE sites): $article_id"
+        if (( current_site_total >= MAX_SITES_PER_TOPIC )); then
+            echo "STOP article limit reached during processing ($current_site_total/$MAX_SITES_PER_TOPIC sites): $article_id"
             break
         fi
 
@@ -466,6 +546,11 @@ while IFS= read -r line || [[ -n "$line" ]]; do
             pubdir="${json_pubdir:-${CONFIG_PUBDIRS[$site_index]}}"
             upload_key="${article_id}|${domain}|${lang}|${geo}|${git_name}|${pubdir}"
             if is_uploaded "$upload_key"; then
+                continue
+            fi
+
+            # 同一域名同一天最多发布 3 篇文章
+            if (( ${DAILY_SITE_COUNT[$site_index]} >= MAX_ARTICLES_PER_SITE_PER_DAY )); then
                 continue
             fi
 
@@ -495,16 +580,15 @@ while IFS= read -r line || [[ -n "$line" ]]; do
         # 完全相同的配置项只上传一次，不同 lang/geo/domain 的配置项互不影响
         upload_key="${article_id}|${domain}|${lang}|${geo}|${git_name}|${pubdir}"
 
-        if [[ $use_orig_ctx -eq 1 ]]; then ctx_id="$orig_ctx_id"; else ctx_id="$(new_ctx_id)"; fi
-
         upload_ctx_id="$(generate_upload_ctx_id)"
         echo "Uploading $article_id ($topic_url) keyword=$keyword site=$git_name pubdir=$pubdir post_uuid=$upload_ctx_id published_count=$best_count"
         if upload_topic "$domain" "$lang" "$geo" "$git_name" "$pubdir" "$keyword" "$upload_ctx_id" "$topic_json" "$api_base"; then
             mark_uploaded "$upload_key"
-            printf '%s|%s\n' "$article_id" "$site_key" >> "$STATE_PAIRS_TMP"
-            SITE_COUNT[$site_index]=$((SITE_COUNT[$site_index] + 1))
+            # 每次发布写回本地数据文件后，立即重新统计各域已发布文章数量
+            refresh_uploaded_stats
+            reload_site_counts
             UPLOAD_COUNT=$((UPLOAD_COUNT + 1))
-            echo "Uploaded $upload_key (site published_count=$best_count -> $((best_count + 1)))"
+            echo "Uploaded $upload_key (site published_count=$best_count -> ${SITE_COUNT[$site_index]}, daily_published_count=${DAILY_SITE_COUNT[$site_index]})"
         else
             mark_failed "$upload_key"
             FAIL_COUNT=$((FAIL_COUNT + 1))
@@ -513,9 +597,12 @@ while IFS= read -r line || [[ -n "$line" ]]; do
     done
 done < "$PROCESS_FILE"
 
+refresh_uploaded_stats
+reload_site_counts
+
 echo "Site published counts:"
 for ((site_index = 0; site_index < SITE_COUNT_TOTAL; site_index++)); do
-    echo "  ${CONFIG_GITS[$site_index]} (${CONFIG_DOMAINS[$site_index]}): ${SITE_COUNT[$site_index]}"
+    echo "  ${CONFIG_GITS[$site_index]} (${CONFIG_DOMAINS[$site_index]}): ${SITE_COUNT[$site_index]} (today ${TODAY}: ${DAILY_SITE_COUNT[$site_index]})"
 done
 
 echo "Done: uploaded=$UPLOAD_COUNT failed=$FAIL_COUNT limit_skipped=$LIMIT_SKIP_COUNT (uploaded_file=$UPLOADED_FILE failed_file=$FAILED_FILE)"
