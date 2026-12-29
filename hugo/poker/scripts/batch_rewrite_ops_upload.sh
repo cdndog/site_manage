@@ -13,6 +13,7 @@ FAILED_FILE="rewrite_failed.list"
 
 TOPIC_FILE=""
 PROCESS_MODE="today"
+MAX_SITES_PER_TOPIC="3"
 
 # 同一篇文章（ctx_id 相同）最多上传到多少个网站
 MAX_SITES_PER_ARTICLE=3
@@ -49,6 +50,7 @@ Usage: $0 -f <topic_file> [options]
   -m <secs>   curl max time, default: 120
   -u <file>   Uploaded record file, default: rewrite_uploaded.list
   -x <file>   Failed record file, default: rewrite_failed.list
+  -n <num>    Max sites per topic, default: 3
   -h          Show this help
 
 Topics are uploaded to api/rewrite_ops.php with post_status=rewrite.
@@ -65,7 +67,7 @@ Remove a line from the uploaded file to retry it.
 EOF
 }
 
-while getopts ":f:t:c:b:k:m:u:x:h" opt; do
+while getopts ":f:t:c:b:k:m:u:x:n:h" opt; do
     case "$opt" in
         f)
             TOPIC_FILE="$OPTARG"
@@ -91,6 +93,9 @@ while getopts ":f:t:c:b:k:m:u:x:h" opt; do
             ;;
         x)
             FAILED_FILE="$OPTARG"
+            ;;
+        n)
+            MAX_SITES_PER_TOPIC="$OPTARG"
             ;;
         h)
             usage
@@ -133,6 +138,11 @@ fi
 
 if [[ ! "$API_TIMEOUT" =~ ^[0-9]+$ || "$API_TIMEOUT" -le 0 ]]; then
     echo "ERROR: Invalid value for -m: $API_TIMEOUT (must be a positive integer)" >&2
+    exit 2
+fi
+
+if [[ ! "$MAX_SITES_PER_TOPIC" =~ ^[0-9]+$ || "$MAX_SITES_PER_TOPIC" -le 0 ]]; then
+    echo "ERROR: Invalid value for -n: $MAX_SITES_PER_TOPIC (must be a positive integer)" >&2
     exit 2
 fi
 
@@ -210,7 +220,7 @@ while IFS= read -r config_line || [[ -n "$config_line" ]]; do
     #   1) git_name|(unused)|lang|geo|domain|pubdir[|mp_id[|series]]
     #   2) mp_id|git_name|site_dir|lang|geo|site_domain|pubdir[|series]
     # 旧配置末尾补一列 mp_id 后，两种脚本都可以直接使用。
-    IFS='|' read -r f1 f2 f3 f4 f5 f6 f7 _rest <<< "$config_line"
+    IFS='|' read -r f1 f2 f3 f4 f5 f6 f7 f8 _rest <<< "$config_line"
 
     if [[ "$f1" == MP_* ]]; then
         git_name="$f2"
@@ -387,26 +397,22 @@ while IFS= read -r line || [[ -n "$line" ]]; do
         continue
     fi
 
-    # 按 | 分割：第1列 ID，第2列 URL，第3列 JSON
     topic_id=$(echo "$line" | cut -d'|' -f1)
     topic_url=$(echo "$line" | cut -d'|' -f2)
     topic_json=$(echo "$line" | cut -d'|' -f3-)
 
-    # JSON 格式不合法则直接跳过（不处理、不记录失败）
     if ! printf '%s' "$topic_json" | jq -e . >/dev/null 2>&1; then
         echo "SKIP invalid JSON: $topic_id" >&2
         continue
     fi
 
     keyword="$(printf '%s' "$topic_json" | jq -r '.title.text[0] // .keyword // empty')"
-    ctx_id="$(printf '%s' "$topic_json" | jq -r '.post_uuid // .ctx_id // empty')"
-    # topic json 中的 pubdir 优先；为空或非字符串时回退到站点配置
+    orig_ctx_id="$(printf '%s' "$topic_json" | jq -r '.post_uuid // .ctx_id // empty')"
     json_pubdir="$(printf '%s' "$topic_json" | jq -r '.pubdir | if type == "string" then . else empty end')"
 
-    # ctx_id 不合法时交给服务端生成，避免整条上传失败
-    if [[ -n "$ctx_id" && ! "$ctx_id" =~ ^[A-Za-z0-9_-]{1,64}$ ]]; then
-        echo "WARN: ignoring invalid ctx_id '$ctx_id' for $topic_id" >&2
-        ctx_id=""
+    if [[ -n "$orig_ctx_id" && ! "$orig_ctx_id" =~ ^[A-Za-z0-9_-]{1,64}$ ]]; then
+        echo "WARN: ignoring invalid ctx_id '$orig_ctx_id' for $topic_id" >&2
+        orig_ctx_id=""
     fi
 
     # 本地记录/统计/去重统一使用文章原始 ctx_id（缺失时退回 topic_id）；
@@ -477,7 +483,6 @@ while IFS= read -r line || [[ -n "$line" ]]; do
 
         site_index="$best_index"
         attempted_sites="${attempted_sites}${site_index} "
-
         git_name="${CONFIG_GITS[$site_index]}"
         site_key="${CONFIG_SITE_KEYS[$site_index]}"
         lang="${CONFIG_LANGS[$site_index]}"
@@ -490,12 +495,7 @@ while IFS= read -r line || [[ -n "$line" ]]; do
         # 完全相同的配置项只上传一次，不同 lang/geo/domain 的配置项互不影响
         upload_key="${article_id}|${domain}|${lang}|${geo}|${git_name}|${pubdir}"
 
-        if [[ -z "$keyword" ]]; then
-            echo "ERROR: cannot extract keyword from title.text[0] / keyword for $topic_id" >&2
-            mark_failed "$upload_key"
-            FAIL_COUNT=$((FAIL_COUNT + 1))
-            continue
-        fi
+        if [[ $use_orig_ctx -eq 1 ]]; then ctx_id="$orig_ctx_id"; else ctx_id="$(new_ctx_id)"; fi
 
         upload_ctx_id="$(generate_upload_ctx_id)"
         echo "Uploading $article_id ($topic_url) keyword=$keyword site=$git_name pubdir=$pubdir post_uuid=$upload_ctx_id published_count=$best_count"
@@ -508,10 +508,15 @@ while IFS= read -r line || [[ -n "$line" ]]; do
         else
             mark_failed "$upload_key"
             FAIL_COUNT=$((FAIL_COUNT + 1))
-            echo "FAILED $upload_key" >&2
+            echo "FAILED $upload_key (trying next site)" >&2
         fi
     done
 done < "$PROCESS_FILE"
+
+echo "Site published counts:"
+for ((site_index = 0; site_index < SITE_COUNT_TOTAL; site_index++)); do
+    echo "  ${CONFIG_GITS[$site_index]} (${CONFIG_DOMAINS[$site_index]}): ${SITE_COUNT[$site_index]}"
+done
 
 echo "Done: uploaded=$UPLOAD_COUNT failed=$FAIL_COUNT limit_skipped=$LIMIT_SKIP_COUNT (uploaded_file=$UPLOADED_FILE failed_file=$FAILED_FILE)"
 
